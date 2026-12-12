@@ -8,7 +8,7 @@ import {
   isRateLimitErrorMessage,
   synthesizeEdgeWithRetry,
   validateEdgeSynthesisInput,
-} from './api/_lib/edgeTts.ts';
+} from './api/tts/edge.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

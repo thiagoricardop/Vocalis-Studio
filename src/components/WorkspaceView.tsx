@@ -91,6 +91,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
   const [selectedRangeText, setSelectedRangeText] = useState('');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [leftDrawerMobileOpen, setLeftDrawerMobileOpen] = useState(false);
   const [rightPanelMobileOpen, setRightPanelMobileOpen] = useState(false);
   const [isQuickDownloading, setIsQuickDownloading] = useState(false);
 
@@ -553,12 +554,24 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
           {doc && (
             <button
               type="button"
-              onClick={toggleChapterSidebar}
-              aria-label="Toggle chapter outline"
+              onClick={() => {
+                if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                  setLeftDrawerMobileOpen((prev) => !prev);
+                } else {
+                  toggleChapterSidebar();
+                }
+              }}
+              aria-label="Toggle chapters and bookmarks"
               title="Chapters & Bookmarks"
-              className="hidden sm:inline-flex p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900 shrink-0"
+              className="relative inline-flex items-center justify-center p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
             >
               <ListTree className="h-4 w-4" />
+              {doc.bookmarks.length > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-indigo-600"
+                />
+              )}
             </button>
           )}
           <h1 className="hidden sm:block text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
@@ -571,7 +584,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           {/* Reader / Editor Segmented Toggle */}
           {doc && (
             <div className="flex items-center p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800">
@@ -582,26 +595,26 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                   setWorkspaceMode('reader');
                 }}
                 className={cn(
-                  'inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap',
+                  'inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap',
                   workspaceMode === 'reader'
                     ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
                     : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
                 )}
               >
-                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                <BookOpen className="hidden sm:inline h-3.5 w-3.5" aria-hidden="true" />
                 Reader
               </button>
               <button
                 type="button"
                 onClick={() => setWorkspaceMode('editor')}
                 className={cn(
-                  'inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap',
+                  'inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap',
                   workspaceMode === 'editor'
                     ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
                     : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
                 )}
               >
-                <FileEdit className="h-3.5 w-3.5" aria-hidden="true" />
+                <FileEdit className="hidden sm:inline h-3.5 w-3.5" aria-hidden="true" />
                 <span>Edit<span className="hidden sm:inline"> Text</span></span>
               </button>
             </div>
@@ -622,7 +635,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
             type="button"
             onClick={() => fileInputRef.current?.click()}
             aria-label="Import document"
-            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-900 transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-900 transition-colors whitespace-nowrap"
           >
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             <span className="hidden sm:inline">Import</span>
@@ -634,7 +647,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
               onClick={() => addBookmarkAtCurrentPosition()}
               aria-label="Bookmark current position"
               title="Bookmark current reading position"
-              className="hidden sm:inline-flex p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-50 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100"
+              className="inline-flex items-center justify-center p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-50 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
             >
               <BookmarkPlus className="h-4 w-4" />
             </button>
@@ -644,7 +657,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
             type="button"
             onClick={toggleTheme}
             aria-label={settings.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-50 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100"
+            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-50 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
           >
             {settings.theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
@@ -653,10 +666,10 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
             type="button"
             onClick={() => setRightPanelMobileOpen(true)}
             aria-label="Open speech configuration"
-            className="xl:hidden inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white whitespace-nowrap shrink-0"
+            className="xl:hidden inline-flex items-center gap-1 px-2 sm:px-3 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white whitespace-nowrap shrink-0"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
-            Voice
+            <span>Voice</span>
           </button>
         </div>
       </header>
@@ -676,7 +689,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
           </div>
         )}
 
-        {/* Left Collapsible Chapter & Bookmark Sidebar */}
+        {/* Left Collapsible Chapter & Bookmark Sidebar (Desktop) */}
         {doc && chapterSidebarOpen && (
           <aside className="hidden md:flex w-56 shrink-0 flex-col border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 overflow-y-auto p-4 space-y-6">
             <div>
@@ -709,8 +722,18 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
             </div>
 
             <div>
-              <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-2">
-                Bookmarks ({doc.bookmarks.length})
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                  Bookmarks ({doc.bookmarks.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => addBookmarkAtCurrentPosition()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+                >
+                  <BookmarkPlus className="h-3 w-3" />
+                  Add
+                </button>
               </div>
               {doc.bookmarks.length === 0 ? (
                 <p className="text-xs text-zinc-500 dark:text-zinc-500">
@@ -745,6 +768,117 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
               )}
             </div>
           </aside>
+        )}
+
+        {/* Left Chapters & Bookmarks Slide-Over Drawer (Mobile Portrait & Landscape < md) */}
+        {doc && leftDrawerMobileOpen && (
+          <div className="fixed inset-0 z-50 md:hidden flex">
+            <div
+              className="fixed inset-0 bg-zinc-950/40"
+              onClick={() => setLeftDrawerMobileOpen(false)}
+              aria-hidden="true"
+            />
+            <aside
+              role="dialog"
+              aria-label="Chapters and bookmarks"
+              className="relative w-72 max-w-[85vw] h-full z-10 shadow-xl bg-white dark:bg-zinc-950 border-r border-zinc-200 dark:border-zinc-800 flex flex-col"
+            >
+              <div className="px-4 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between shrink-0">
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  Chapters &amp; Bookmarks
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setLeftDrawerMobileOpen(false)}
+                  aria-label="Close chapters and bookmarks"
+                  className="p-1 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-4 space-y-6">
+                <div>
+                  <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-2">
+                    Chapters ({doc.chapters.length})
+                  </div>
+                  <div className="space-y-1">
+                    {doc.chapters.map((ch) => {
+                      const firstParaId = ch.paragraphIds[0];
+                      const isCurrent = doc.chunks[activeChunkIndex]?.chapterId === ch.id;
+                      return (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() => {
+                            if (firstParaId) void playFromParagraph(firstParaId);
+                            setLeftDrawerMobileOpen(false);
+                          }}
+                          className={cn(
+                            'w-full text-left px-2.5 py-2 text-xs rounded-md transition-colors',
+                            isCurrent
+                              ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-medium border border-indigo-200 dark:border-indigo-900'
+                              : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900'
+                          )}
+                        >
+                          <span className="line-clamp-2 leading-snug">{ch.title}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                      Bookmarks ({doc.bookmarks.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => addBookmarkAtCurrentPosition()}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60"
+                    >
+                      <BookmarkPlus className="h-3 w-3" />
+                      Add Bookmark
+                    </button>
+                  </div>
+                  {doc.bookmarks.length === 0 ? (
+                    <p className="text-xs text-zinc-500 dark:text-zinc-500">
+                      Tap &ldquo;Add Bookmark&rdquo; or the bookmark icon in the top bar to save your place.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {doc.bookmarks.map((bm) => (
+                        <div
+                          key={bm.id}
+                          className="flex items-start justify-between gap-2 px-2 py-2 rounded-md bg-zinc-50 dark:bg-zinc-900/70"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              jumpToBookmark(bm);
+                              setLeftDrawerMobileOpen(false);
+                            }}
+                            className="text-left text-xs text-zinc-800 dark:text-zinc-200 hover:text-indigo-600 dark:hover:text-indigo-400 line-clamp-2 flex items-start gap-1.5 flex-1 min-w-0"
+                          >
+                            <Bookmark className="h-3.5 w-3.5 mt-0.5 shrink-0 text-indigo-500" />
+                            <span>{bm.label}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteBookmark(bm.id)}
+                            aria-label={`Delete bookmark ${bm.label}`}
+                            className="p-1 text-zinc-400 hover:text-red-500 shrink-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </aside>
+          </div>
         )}
 
         {/* Center Document Canvas + Timeline */}

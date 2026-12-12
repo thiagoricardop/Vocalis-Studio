@@ -410,7 +410,7 @@ test('Edge TTS API validation enforces allowlisted voices, length limits, and sa
     formatEdgeRate,
     MAX_TEXT_CHARS,
     validateEdgeSynthesisInput,
-  } = await import('../../api/_lib/edgeTts');
+  } = await import('../../api/tts/edge');
 
   assert.equal(formatEdgeRate(1.0), '+0%');
   assert.equal(formatEdgeRate(1.25), '+25%');

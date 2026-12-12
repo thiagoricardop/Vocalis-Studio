@@ -1,5 +1,31 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { EDGE_STATUS_PAYLOAD } from '../../_lib/edgeTts';
+
+const EDGE_VOICES = [
+  'en-US-AndrewMultilingualNeural',
+  'en-US-AvaMultilingualNeural',
+  'en-US-EmmaMultilingualNeural',
+  'en-US-BrianMultilingualNeural',
+  'en-US-AriaNeural',
+  'en-US-GuyNeural',
+  'en-US-JennyNeural',
+  'en-GB-SoniaNeural',
+  'en-GB-RyanNeural',
+  'pt-BR-FranciscaNeural',
+  'pt-BR-AntonioNeural',
+  'pt-BR-ThalitaMultilingualNeural',
+  'es-ES-ElviraNeural',
+  'es-MX-DaliaNeural',
+  'fr-FR-DeniseNeural',
+  'de-DE-KatjaNeural',
+] as const;
+
+export const EDGE_STATUS_PAYLOAD = {
+  available: true,
+  engine: 'edge-read-aloud',
+  format: 'audio-24khz-96kbitrate-mono-mp3',
+  voices: [...EDGE_VOICES],
+  sampleRate: 24000,
+} as const;
 
 export default function handler(req: IncomingMessage, res: ServerResponse): void {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
