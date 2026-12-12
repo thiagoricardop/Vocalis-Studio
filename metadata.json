@@ -1,0 +1,6 @@
+{
+  "name": "Vocalis Studio",
+  "description": "Fast neural text-to-speech and interactive document listening platform powered by Microsoft Edge Read Aloud neural voices with progressive playback, three-voice comparison, and MP3/WAV exports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

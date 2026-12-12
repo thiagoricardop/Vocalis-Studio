@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Production & build output
+build/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Vercel & local tooling
+.vercel/
+.playwright-cli/
+.aistudio/
+
+# Environment variables
+.env*
+!.env.example
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log

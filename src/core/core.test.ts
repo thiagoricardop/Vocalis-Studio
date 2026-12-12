@@ -1,0 +1,489 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  buildAudioCacheKey,
+  estimateSpeechDurationSec,
+  normalizeTextForSpeech,
+} from './textNormalizer';
+import {
+  buildDocumentStructure,
+  estimateActiveSentenceInChunk,
+  estimateTargetOffsetRatioInChunk,
+  getSegmentationConfig,
+  resolveChunkIndexForTarget,
+  splitChunkAtTarget,
+  splitIntoSentences,
+  splitOversizedSentence,
+} from './textSegmenter';
+import {
+  calculateRealtimeFactor,
+  computeGenerationOrder,
+  recommendAdaptiveChunkChars,
+} from './priorityQueue';
+import {
+  concatenatePcmChunks,
+  decodeWavToPcmFloat32,
+  encodeMp3Bytes,
+  encodeWavBytes,
+  validatePcmAudio,
+  verifyMp3Header,
+  verifyWavHeader,
+} from './audioEncoder';
+import { DEFAULT_VOICE_ID, getAllVoices, getVoiceById, VOICE_CATALOG } from './voiceRegistry';
+
+// Helper to synthesize a clean non-silent 440Hz sine PCM buffer for deterministic encoder tests
+function makeSinePcm(durationSec: number, sampleRate = 24000, freq = 440): Float32Array {
+  const len = Math.floor(durationSec * sampleRate);
+  const pcm = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    pcm[i] = 0.25 * Math.sin((2 * Math.PI * freq * i) / sampleRate);
+  }
+  return pcm;
+}
+
+test('textNormalizer expands academic abbreviations, math symbols, and respects skipReferences', () => {
+  const input = 'Prof. Chen et al. [1, 2] showed α ≥ 0.05 in Fig. 3 (e.g., $x^2$).';
+  const spoken = normalizeTextForSpeech(input, {
+    skipReferences: true,
+    expandAbbreviations: true,
+    preserveMathContext: true,
+    footnoteMode: 'skip',
+    cleanPageArtifacts: true,
+  });
+
+  assert.match(spoken, /Professor Chen and others/);
+  assert.doesNotMatch(spoken, /\[1, 2\]/);
+  assert.match(spoken, /alpha/);
+  assert.match(spoken, /greater than or equal to/);
+  assert.match(spoken, /Figure 3/);
+  assert.match(spoken, /for example,/);
+  assert.match(spoken, /x squared/);
+});
+
+test('buildAudioCacheKey is deterministic and changes when voice, speed, or text changes', () => {
+  const base = buildAudioCacheKey({
+    normalizedText: 'Hello world.',
+    engine: 'edge-read-aloud',
+    modelVersion: 'edge-neural-v1',
+    voiceId: 'edge_ava',
+    speed: 1.0,
+  });
+  const same = buildAudioCacheKey({
+    normalizedText: 'Hello world.',
+    engine: 'edge-read-aloud',
+    modelVersion: 'edge-neural-v1',
+    voiceId: 'edge_ava',
+    speed: 1.0,
+  });
+  const diffVoice = buildAudioCacheKey({
+    normalizedText: 'Hello world.',
+    engine: 'edge-read-aloud',
+    modelVersion: 'edge-neural-v1',
+    voiceId: 'edge_andrew',
+    speed: 1.0,
+  });
+  const diffSpeed = buildAudioCacheKey({
+    normalizedText: 'Hello world.',
+    engine: 'edge-read-aloud',
+    modelVersion: 'edge-neural-v1',
+    voiceId: 'edge_ava',
+    speed: 1.25,
+  });
+
+  assert.equal(base, same);
+  assert.notEqual(base, diffVoice);
+  assert.notEqual(base, diffSpeed);
+});
+
+test('splitIntoSentences respects abbreviations and decimal numbers', () => {
+  const text = 'Dr. Smith measured 3.14 seconds in the U.S. lab! Did it work? Yes.';
+  const sentences = splitIntoSentences(text, 0);
+  assert.equal(sentences.length, 3);
+  assert.equal(sentences[0].text, 'Dr. Smith measured 3.14 seconds in the U.S. lab!');
+  assert.equal(sentences[1].text, 'Did it work?');
+  assert.equal(sentences[2].text, 'Yes.');
+});
+
+test('splitOversizedSentence breaks long sentences cleanly at clause boundaries without dropping words', () => {
+  const longSentence =
+    'Progressive synthesis requires careful buffering across browser workers, because uncontrolled concurrent inference exhausts memory; furthermore, chunk concatenation must preserve smooth phoneme transitions, while allowing users to seek freely to any paragraph in a long document.';
+  const parts = splitOversizedSentence(longSentence, 120);
+  assert.ok(parts.length >= 2);
+  for (const p of parts) {
+    assert.ok(p.length <= 120);
+  }
+  const rejoined = parts.join(' ').replace(/\s+/g, ' ');
+  assert.equal(rejoined, longSentence);
+});
+
+test('buildDocumentStructure creates chapters, paragraphs, sentences, small first chunk, and preserves unchanged chunks on edit', () => {
+  const raw = `# Chapter 1: Fast Audio
+
+First sentence is short and fast. Second sentence follows right away. Third sentence starts a steady chunk with richer prose for natural prosody.
+
+## Chapter 2: Navigation
+
+Jumping to chapter two must prioritize this paragraph without discarding chapter one audio.`;
+
+  const compactConfig = {
+    initialChunkMaxChars: 120,
+    steadyChunkMaxChars: 160,
+    hardMaxChars: 220,
+    flushOnHeadings: true,
+    earlyFirstChunkCapSentences: 2,
+  };
+
+  const doc1 = buildDocumentStructure({
+    id: 'doc_1',
+    title: 'Test Paper',
+    rawText: raw,
+    sourceType: 'markdown',
+    config: compactConfig,
+  });
+
+  assert.equal(doc1.chapters.length, 2);
+  assert.ok(doc1.paragraphs.length >= 4);
+  assert.ok(doc1.chunks.length >= 3);
+  assert.ok(doc1.chunks[0].normalizedText.length <= 200);
+
+  // Mark all chunks ready as if synthesized
+  const synthesizedChunks = doc1.chunks.map((c) => ({
+    ...c,
+    status: 'ready' as const,
+    actualDurationSec: 3.2,
+  }));
+
+  // Edit only Chapter 2 paragraph; Chapter 1 chunks must stay 'ready'!
+  const editedRaw = raw.replace(
+    'Jumping to chapter two must prioritize this paragraph without discarding chapter one audio.',
+    'Edited chapter two paragraph invalidates only its own chunk.'
+  );
+
+  const doc2 = buildDocumentStructure({
+    id: 'doc_1',
+    title: 'Test Paper',
+    rawText: editedRaw,
+    sourceType: 'markdown',
+    existingChunks: synthesizedChunks,
+    config: compactConfig,
+  });
+
+  assert.equal(doc2.chunks[0].status, 'ready');
+  assert.equal(doc2.chunks[doc2.chunks.length - 1].status, 'ungenerated');
+
+  // Target resolution maps paragraph & sentence back to exact chunk index
+  const lastPara = doc2.paragraphs[doc2.paragraphs.length - 1];
+  const targetChunkIdx = resolveChunkIndexForTarget(doc2, { paragraphId: lastPara.id });
+  assert.equal(targetChunkIdx, doc2.chunks.length - 1);
+
+  const estSent = estimateActiveSentenceInChunk(doc2, doc2.chunks[0], 0.5);
+  assert.ok(estSent !== null);
+});
+
+test('priorityQueue reprioritizes from ungenerated playback index without discarding earlier ready chunks', () => {
+  const doc = buildDocumentStructure({
+    id: 'doc_q',
+    title: 'Queue Test',
+    rawText: '# Ch 1\n\nPara one text here.\n\nPara two text here.\n\n# Ch 2\n\nPara three text here.\n\nPara four text here.',
+    sourceType: 'markdown',
+    config: {
+      initialChunkMaxChars: 40,
+      steadyChunkMaxChars: 50,
+      hardMaxChars: 80,
+      flushOnHeadings: true,
+      earlyFirstChunkCapSentences: 1,
+    },
+  });
+
+  // Suppose chunk 0 is ready, user jumps to chunk 2 (ungenerated)
+  doc.chunks[0].status = 'ready';
+  doc.chunks[0].actualDurationSec = 4.0;
+
+  const plan = computeGenerationOrder({
+    chunks: doc.chunks,
+    playbackIndex: 2,
+    bufferTargetSec: 20,
+  });
+
+  assert.equal(plan.orderedIndices[0], 2);
+  assert.equal(plan.bufferedAheadSec, 0);
+  assert.equal(plan.shouldGenerateNext, true);
+
+  // RTF & adaptive chunking checks
+  const fastRtf = calculateRealtimeFactor(400, 2.0); // 0.2x
+  const slowRtf = calculateRealtimeFactor(3200, 2.0); // 1.6x
+  assert.equal(fastRtf, 0.2);
+  assert.equal(slowRtf, 1.6);
+  assert.ok(recommendAdaptiveChunkChars(fastRtf, 360) > recommendAdaptiveChunkChars(slowRtf, 360));
+});
+
+test('audioEncoder validates PCM, concatenates smoothly, and produces genuine verified WAV and 192kbps MP3 files', () => {
+  const pcm1 = makeSinePcm(0.5, 24000, 440);
+  const pcm2 = makeSinePcm(0.5, 24000, 520);
+
+  // Validation catches silence and NaN
+  const validReport = validatePcmAudio(pcm1, 24000);
+  assert.equal(validReport.valid, true);
+  assert.equal(validReport.isSilent, false);
+
+  const silentReport = validatePcmAudio(new Float32Array(2400), 24000);
+  assert.equal(silentReport.valid, false);
+  assert.equal(silentReport.isSilent, true);
+
+  const nanPcm = new Float32Array(pcm1);
+  nanPcm[100] = Number.NaN;
+  const nanReport = validatePcmAudio(nanPcm, 24000);
+  assert.equal(nanReport.valid, false);
+  assert.equal(nanReport.hasNaN, true);
+
+  // Concatenation preserves audio length minus tiny 4ms crossfade
+  const merged = concatenatePcmChunks([pcm1, pcm2], 24000, 4);
+  assert.ok(merged.length > 23500 && merged.length <= 24000);
+
+  // Genuine WAV export & verification
+  const wavBytes = encodeWavBytes(merged, 24000);
+  const wavCheck = verifyWavHeader(wavBytes);
+  assert.equal(wavCheck.valid, true);
+  assert.equal(wavCheck.sampleRate, 24000);
+  assert.equal(wavCheck.channels, 1);
+  assert.ok(Math.abs(wavCheck.durationSec - merged.length / 24000) < 0.02);
+
+  // Round-trip WAV decode
+  const decodedWav = decodeWavToPcmFloat32(wavBytes);
+  assert.equal(decodedWav.sampleRate, 24000);
+  assert.equal(decodedWav.channels, 1);
+  assert.equal(decodedWav.pcm.length, merged.length);
+  assert.ok(Math.abs(decodedWav.pcm[500] - merged[500]) < 0.001);
+
+  // Genuine MP3 export (192 kbps) & MPEG Layer III frame sync verification
+  const mp3Bytes = encodeMp3Bytes(merged, 24000, 192);
+  const mp3Check = verifyMp3Header(mp3Bytes);
+  assert.equal(mp3Check.valid, true);
+  // Confirm MP3 is NOT a renamed WAV
+  const notWav = verifyWavHeader(mp3Bytes);
+  assert.equal(notWav.valid, false);
+  assert.ok(mp3Bytes.byteLength > 2000 && mp3Bytes.byteLength < wavBytes.byteLength);
+});
+
+test('voiceRegistry exposes 16 curated Microsoft Edge Read Aloud neural voices with valid metadata', () => {
+  const voices = getAllVoices();
+  assert.equal(voices.length, 16);
+  assert.equal(VOICE_CATALOG.length, 16);
+  assert.ok(getVoiceById(DEFAULT_VOICE_ID));
+  for (const v of voices) {
+    assert.equal(v.engine, 'edge-read-aloud');
+    assert.ok(Boolean(v.edgeVoiceName));
+    assert.ok(v.description.length > 0);
+  }
+  assert.ok(estimateSpeechDurationSec('One two three four five six seven eight.') > 1);
+
+  const edgeSeg = getSegmentationConfig({
+    academicOptions: {
+      skipReferences: true,
+      expandAbbreviations: true,
+      preserveMathContext: true,
+      footnoteMode: 'skip',
+      cleanPageArtifacts: true,
+    },
+  });
+  assert.equal(edgeSeg.initialChunkMaxChars, 550);
+  assert.equal(edgeSeg.steadyChunkMaxChars, 2200);
+});
+
+test('Edge Read Aloud chunking packs a 3,000-character document into 2-3 efficient requests', () => {
+  const para =
+    'Artificial intelligence speech synthesis transforms long technical articles, essays, and ebooks into natural spoken narration while preserving cadence, emphasis, and readability across every paragraph. ';
+  // 15 paragraphs (~2,925 chars total)
+  const longText = Array.from({ length: 15 }, (_, i) => `Paragraph ${i + 1}. ${para}`).join('\n\n');
+  assert.ok(longText.length >= 2800 && longText.length <= 3400);
+
+  const doc = buildDocumentStructure({
+    id: 'doc_edge',
+    title: 'Edge Doc',
+    rawText: longText,
+    sourceType: 'text',
+    config: getSegmentationConfig({
+      academicOptions: {
+        skipReferences: true,
+        expandAbbreviations: true,
+        preserveMathContext: true,
+        footnoteMode: 'skip',
+        cleanPageArtifacts: true,
+      },
+    }),
+  });
+
+  // First chunk <= 550 chars for fast start, remaining packed into ~2,200 char steady chunks
+  assert.ok(doc.chunks.length <= 3, `Expected <=3 Edge chunks, got ${doc.chunks.length}`);
+  assert.ok(doc.chunks[0].normalizedText.length <= 600);
+});
+
+test('Play from here splits ungenerated multi-paragraph chunks cleanly and estimates exact cached offsets', () => {
+  const raw = [
+    'First paragraph opens the essay cleanly.',
+    'Second paragraph develops the main argument with supporting facts.',
+    'Third paragraph is where the user clicks Play from here.',
+    'Fourth paragraph wraps up the section nicely.',
+  ].join('\n\n');
+
+  const doc = buildDocumentStructure({
+    id: 'doc_pfh',
+    title: 'Play From Here Test',
+    rawText: raw,
+    sourceType: 'text',
+    config: getSegmentationConfig({
+      academicOptions: {
+        skipReferences: true,
+        expandAbbreviations: true,
+        preserveMathContext: true,
+        footnoteMode: 'skip',
+        cleanPageArtifacts: true,
+      },
+    }),
+  });
+
+  // All 4 short paragraphs pack into 1 Edge chunk initially
+  assert.equal(doc.chunks.length, 1);
+  const para3 = doc.paragraphs[2];
+  assert.ok(para3);
+
+  // If chunk is already cached, offset ratio jumps directly to paragraph 3 (0 network calls)
+  const ratioPara1 = estimateTargetOffsetRatioInChunk(doc, doc.chunks[0], {
+    paragraphId: doc.paragraphs[0].id,
+  });
+  const ratioPara3 = estimateTargetOffsetRatioInChunk(doc, doc.chunks[0], {
+    paragraphId: para3.id,
+  });
+  assert.equal(ratioPara1, 0);
+  assert.ok(ratioPara3 > 0.35 && ratioPara3 < 0.75, `Unexpected ratio ${ratioPara3}`);
+
+  // If chunk is NOT yet generated, splitting anchors playback on the exact first word of paragraph 3
+  const split = splitChunkAtTarget(doc, 0, { paragraphId: para3.id });
+  assert.equal(split.didSplit, true);
+  assert.equal(split.targetChunkIndex, 1);
+  assert.equal(split.doc.chunks.length, 2);
+  assert.ok(split.doc.chunks[1].text.startsWith('Third paragraph is where the user clicks Play from here.'));
+  assert.ok(split.doc.chunks[0].text.startsWith('First paragraph opens'));
+});
+
+test('priorityQueue pauses generation when maxLookaheadSec is satisfied and resumes as playback advances', () => {
+  const raw = Array.from(
+    { length: 8 },
+    (_, i) => `Section ${i + 1}. This is a substantial paragraph with enough words to last several seconds.`
+  ).join('\n\n');
+  const doc = buildDocumentStructure({
+    id: 'doc_jit',
+    title: 'JIT Test',
+    rawText: raw,
+    sourceType: 'text',
+  });
+
+  doc.chunks[0].status = 'ready';
+  doc.chunks[0].actualDurationSec = 45;
+
+  // At offset 0s, 45s buffered ahead >= 35s cap -> should NOT generate next yet
+  const pausedPlan = computeGenerationOrder({
+    chunks: doc.chunks,
+    playbackIndex: 0,
+    playbackOffsetInChunkSec: 0,
+    bufferTargetSec: 25,
+    maxLookaheadSec: 35,
+  });
+  assert.equal(pausedPlan.shouldGenerateNext, false);
+  assert.ok(pausedPlan.orderedIndices.length > 0);
+
+  // At offset 20s, only 25s buffered ahead < 35s cap -> resumes generating next chunk just-in-time!
+  const resumePlan = computeGenerationOrder({
+    chunks: doc.chunks,
+    playbackIndex: 0,
+    playbackOffsetInChunkSec: 20,
+    bufferTargetSec: 25,
+    maxLookaheadSec: 35,
+  });
+  assert.equal(resumePlan.shouldGenerateNext, true);
+  assert.equal(resumePlan.orderedIndices[0], 1);
+});
+
+test('Edge TTS API validation enforces allowlisted voices, length limits, and safe speed formatting', async () => {
+  const {
+    formatEdgeRate,
+    MAX_TEXT_CHARS,
+    validateEdgeSynthesisInput,
+  } = await import('../../api/_lib/edgeTts');
+
+  assert.equal(formatEdgeRate(1.0), '+0%');
+  assert.equal(formatEdgeRate(1.25), '+25%');
+  assert.equal(formatEdgeRate(0.75), '-25%');
+  assert.equal(formatEdgeRate(99), '+100%');
+  assert.equal(formatEdgeRate(0.1), '-50%');
+
+  const valid = validateEdgeSynthesisInput({
+    text: 'Hello\u0000 world.\nNew line.',
+    voice: 'en-US-AvaMultilingualNeural',
+    speed: 1.1,
+  });
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.text, 'Hello world.\nNew line.');
+    assert.equal(valid.lang, 'en-US');
+    assert.equal(valid.rate, '+10%');
+  }
+
+  const empty = validateEdgeSynthesisInput({ text: '   ' });
+  assert.equal(empty.ok, false);
+
+  const badVoice = validateEdgeSynthesisInput({ text: 'Hello', voice: '../etc/passwd' });
+  assert.equal(badVoice.ok, false);
+
+  const tooLong = validateEdgeSynthesisInput({ text: 'a'.repeat(MAX_TEXT_CHARS + 1) });
+  assert.equal(tooLong.ok, false);
+});
+
+test('Vercel serverless API handlers enforce HTTP methods and return valid status payload', async () => {
+  const statusHandler = (await import('../../api/tts/edge/status')).default;
+  const edgeHandler = (await import('../../api/tts/edge')).default;
+
+  const makeMockRes = () => {
+    const headers: Record<string, string> = {};
+    let body = '';
+    return {
+      statusCode: 200,
+      setHeader(k: string, v: string) {
+        headers[k.toLowerCase()] = String(v);
+      },
+      end(chunk?: string | Buffer) {
+        if (chunk) body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
+      },
+      getHeaders: () => headers,
+      getBody: () => body,
+    };
+  };
+
+  // Status GET succeeds
+  const resGet = makeMockRes();
+  statusHandler({ method: 'GET' } as never, resGet as never);
+  assert.equal(resGet.statusCode, 200);
+  const parsed = JSON.parse(resGet.getBody());
+  assert.equal(parsed.available, true);
+  assert.equal(parsed.engine, 'edge-read-aloud');
+  assert.equal(parsed.voices.length, 16);
+
+  // Status POST rejected with 405
+  const resBadStatus = makeMockRes();
+  statusHandler({ method: 'POST' } as never, resBadStatus as never);
+  assert.equal(resBadStatus.statusCode, 405);
+
+  // Synthesis GET rejected with 405
+  const resBadEdge = makeMockRes();
+  await edgeHandler({ method: 'GET' } as never, resBadEdge as never);
+  assert.equal(resBadEdge.statusCode, 405);
+
+  // Synthesis POST with invalid voice rejected with 400
+  const resBadVoice = makeMockRes();
+  await edgeHandler(
+    { method: 'POST', body: { text: 'Hello', voice: 'unknown-voice' } } as never,
+    resBadVoice as never
+  );
+  assert.equal(resBadVoice.statusCode, 400);
+});
