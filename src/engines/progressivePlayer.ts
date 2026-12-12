@@ -1,4 +1,12 @@
 import type { PlayerStatus } from '../types';
+import {
+  acquirePlaybackKeepAlive,
+  ensureSharedContextRunning,
+  getSharedAudioContext,
+  releasePlaybackKeepAlive,
+  shouldResumeAudioContextState,
+  unlockAudioEngine,
+} from './iosAudioSession';
 
 export interface PlaybackSnapshot {
   status: PlayerStatus;
@@ -19,15 +27,18 @@ export interface ProgressivePlayerCallbacks {
 /**
  * Sample-accurate Web Audio API progressive chunk player.
  *
- * - Plays decoded Float32Array PCM chunks immediately upon arrival.
+ * - Shares a single iOS-safe AudioContext across the entire app so decoding new
+ *   chunks never interrupts active playback on iPhone / iPad Safari.
  * - Independent playback speed (0.5x to 3.0x) via AudioBufferSourceNode.playbackRate
  *   without regenerating speech.
- * - Handles seamless chunk handoff, pause/resume, seeking, and buffering recovery.
+ * - Handles seamless chunk handoff, pause/resume, seeking, iOS interrupted-state
+ *   recovery, and buffering recovery.
  */
 export class ProgressiveAudioPlayer {
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
+  private playbackStartToken = 0;
 
   private audioBuffers = new Map<number, AudioBuffer>();
   private rawPcmMap = new Map<number, { pcm: Float32Array; sampleRate: number }>();
@@ -49,17 +60,17 @@ export class ProgressiveAudioPlayer {
   }
 
   private ensureContext(): AudioContext {
-    if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-      this.gainNode = this.ctx.createGain();
+    const shared = getSharedAudioContext();
+    if (this.ctx !== shared || !this.gainNode) {
+      this.ctx = shared;
+      this.gainNode = shared.createGain();
       this.gainNode.gain.value = this.volume;
-      this.gainNode.connect(this.ctx.destination);
+      this.gainNode.connect(shared.destination);
+      // Recreate cached AudioBuffers lazily against the new context if ever recreated
+      this.audioBuffers.clear();
     }
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
+    if (shouldResumeAudioContextState(this.ctx.state)) {
+      void this.ctx.resume().catch(() => {});
     }
     return this.ctx;
   }
@@ -69,7 +80,9 @@ export class ProgressiveAudioPlayer {
   }
 
   clearBuffers() {
+    this.playbackStartToken++;
     this.stopSourceOnly();
+    releasePlaybackKeepAlive('progressive');
     this.audioBuffers.clear();
     this.rawPcmMap.clear();
     this.activeChunkIndex = 0;
@@ -85,9 +98,9 @@ export class ProgressiveAudioPlayer {
     this.rawPcmMap.set(chunkIndex, { pcm, sampleRate });
 
     // Create AudioBuffer eagerly if context exists, otherwise lazy on play
-    if (this.ctx) {
+    if (this.ctx && this.ctx.state !== 'closed') {
       const buf = this.ctx.createBuffer(1, pcm.length, sampleRate);
-      buf.copyToChannel(new Float32Array(pcm), 0);
+      buf.getChannelData(0).set(pcm);
       this.audioBuffers.set(chunkIndex, buf);
     } else {
       this.audioBuffers.delete(chunkIndex);
@@ -145,13 +158,15 @@ export class ProgressiveAudioPlayer {
     if (!raw) return null;
     const ctx = this.ensureContext();
     const buf = ctx.createBuffer(1, raw.pcm.length, raw.sampleRate);
-    buf.copyToChannel(new Float32Array(raw.pcm), 0);
+    buf.getChannelData(0).set(raw.pcm);
     this.audioBuffers.set(chunkIndex, buf);
     return buf;
   }
 
   playFromChunk(chunkIndex: number, offsetSec = 0) {
+    unlockAudioEngine({ keepAliveOwner: 'progressive' });
     this.ensureContext();
+    this.playbackStartToken++;
     this.stopSourceOnly();
     this.activeChunkIndex = Math.max(0, chunkIndex);
     this.chunkOffsetSec = Math.max(0, offsetSec);
@@ -160,6 +175,7 @@ export class ProgressiveAudioPlayer {
       this.bufferingStartedAt = null;
       this.startChunkPlayback(this.activeChunkIndex, this.chunkOffsetSec);
     } else {
+      acquirePlaybackKeepAlive('progressive');
       this.bufferingStartedAt = performance.now();
       this.setStatus('buffering');
       this.callbacks.onBufferingStart(this.activeChunkIndex);
@@ -170,6 +186,7 @@ export class ProgressiveAudioPlayer {
     const ctx = this.ensureContext();
     const buffer = this.getOrCreateBuffer(chunkIndex);
     if (!buffer) {
+      acquirePlaybackKeepAlive('progressive');
       this.bufferingStartedAt = performance.now();
       this.setStatus('buffering');
       this.callbacks.onBufferingStart(chunkIndex);
@@ -177,56 +194,79 @@ export class ProgressiveAudioPlayer {
     }
 
     this.stopSourceOnly();
+    acquirePlaybackKeepAlive('progressive');
+    const token = ++this.playbackStartToken;
 
-    const safeOffset = Math.max(0, Math.min(buffer.duration - 0.01, offsetSec));
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.playbackRate.value = this.playbackRate;
-    source.connect(this.gainNode!);
+    const launch = (activeCtx: AudioContext) => {
+      if (token !== this.playbackStartToken) return;
+      const safeOffset = Math.max(0, Math.min(Math.max(0, buffer.duration - 0.01), offsetSec));
+      const source = activeCtx.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.value = this.playbackRate;
+      source.connect(this.gainNode!);
 
-    this.activeSource = source;
-    this.activeChunkIndex = chunkIndex;
-    this.chunkOffsetSec = safeOffset;
-    this.chunkStartedCtxTime = ctx.currentTime;
+      this.activeSource = source;
+      this.activeChunkIndex = chunkIndex;
+      this.chunkOffsetSec = safeOffset;
+      this.chunkStartedCtxTime = activeCtx.currentTime;
 
-    source.onended = () => {
-      if (this.activeSource !== source) return;
-      this.activeSource = null;
-      if (this.status !== 'playing') return;
+      source.onended = () => {
+        if (this.activeSource !== source) return;
+        this.activeSource = null;
+        if (this.status !== 'playing') return;
 
-      this.callbacks.onChunkEnded(chunkIndex);
-      const nextIndex = chunkIndex + 1;
-      if (nextIndex < this.totalChunks) {
-        this.activeChunkIndex = nextIndex;
-        this.chunkOffsetSec = 0;
-        if (this.rawPcmMap.has(nextIndex)) {
-          this.startChunkPlayback(nextIndex, 0);
+        this.callbacks.onChunkEnded(chunkIndex);
+        const nextIndex = chunkIndex + 1;
+        if (nextIndex < this.totalChunks) {
+          this.activeChunkIndex = nextIndex;
+          this.chunkOffsetSec = 0;
+          if (this.rawPcmMap.has(nextIndex)) {
+            this.startChunkPlayback(nextIndex, 0);
+          } else {
+            this.bufferingStartedAt = performance.now();
+            this.setStatus('buffering');
+            this.callbacks.onBufferingStart(nextIndex);
+          }
         } else {
-          this.bufferingStartedAt = performance.now();
-          this.setStatus('buffering');
-          this.callbacks.onBufferingStart(nextIndex);
+          this.chunkOffsetSec = buffer.duration;
+          releasePlaybackKeepAlive('progressive');
+          this.setStatus('completed');
         }
-      } else {
-        this.chunkOffsetSec = buffer.duration;
-        this.setStatus('completed');
-      }
+      };
+
+      source.start(0, safeOffset);
+      this.setStatus('playing');
+      this.startTicker();
     };
 
-    source.start(0, safeOffset);
-    this.setStatus('playing');
-    this.startTicker();
+    if (shouldResumeAudioContextState(ctx.state)) {
+      void ensureSharedContextRunning().then((readyCtx) => {
+        if (token !== this.playbackStartToken) return;
+        // Re-ensure gainNode is connected to the active shared context
+        const syncedCtx = this.ensureContext();
+        launch(readyCtx === syncedCtx ? readyCtx : syncedCtx);
+      });
+    } else {
+      launch(ctx);
+    }
   }
 
   pause() {
-    if (this.status !== 'playing' && this.status !== 'buffering') return;
+    this.playbackStartToken++;
+    if (this.status !== 'playing' && this.status !== 'buffering') {
+      releasePlaybackKeepAlive('progressive');
+      return;
+    }
     if (this.status === 'playing') {
       this.chunkOffsetSec = this.getCurrentChunkElapsed();
     }
     this.stopSourceOnly();
+    releasePlaybackKeepAlive('progressive');
     this.setStatus('paused');
   }
 
   resume() {
+    unlockAudioEngine({ keepAliveOwner: 'progressive' });
     if (this.status === 'paused') {
       this.playFromChunk(this.activeChunkIndex, this.chunkOffsetSec);
     } else if (this.status === 'idle' || this.status === 'completed') {
@@ -235,7 +275,9 @@ export class ProgressiveAudioPlayer {
   }
 
   stop() {
+    this.playbackStartToken++;
     this.stopSourceOnly();
+    releasePlaybackKeepAlive('progressive');
     this.bufferingStartedAt = null;
     this.chunkOffsetSec = 0;
     this.setStatus('idle');
@@ -342,12 +384,14 @@ export class ProgressiveAudioPlayer {
 /**
  * Standalone lightweight player for voice previews, "Read selection" clips,
  * and Voice Comparison Laboratory A/B/C audition mode.
+ * Shares the app's iOS-unlocked AudioContext so previews work reliably on iPhone/iPad.
  */
 export class ClipAudioPlayer {
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
   private source: AudioBufferSourceNode | null = null;
   private buffer: AudioBuffer | null = null;
+  private playToken = 0;
   private startedAt = 0;
   private offsetSec = 0;
   private isPlaying = false;
@@ -357,16 +401,16 @@ export class ClipAudioPlayer {
   private rafId: number | null = null;
 
   private ensureCtx(): AudioContext {
-    if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
-      this.gainNode = this.ctx.createGain();
+    const shared = getSharedAudioContext();
+    if (this.ctx !== shared || !this.gainNode) {
+      this.ctx = shared;
+      this.gainNode = shared.createGain();
       this.gainNode.gain.value = this.volume;
-      this.gainNode.connect(this.ctx.destination);
+      this.gainNode.connect(shared.destination);
     }
-    if (this.ctx.state === 'suspended') void this.ctx.resume();
+    if (shouldResumeAudioContextState(this.ctx.state)) {
+      void this.ctx.resume().catch(() => {});
+    }
     return this.ctx;
   }
 
@@ -383,8 +427,10 @@ export class ClipAudioPlayer {
   ) {
     this.stop();
     const ctx = this.ensureCtx();
+    acquirePlaybackKeepAlive('clip');
+
     const buf = ctx.createBuffer(1, pcm.length, sampleRate);
-    buf.copyToChannel(new Float32Array(pcm), 0);
+    buf.getChannelData(0).set(pcm);
     this.buffer = buf;
 
     this.volume = options?.volume ?? 1;
@@ -398,28 +444,43 @@ export class ClipAudioPlayer {
           ? buf.duration * Math.max(0, Math.min(0.98, options.startRatio))
           : 0;
 
-    this.offsetSec = Math.max(0, Math.min(buf.duration - 0.01, startOffset));
+    this.offsetSec = Math.max(0, Math.min(Math.max(0, buf.duration - 0.01), startOffset));
     this.onProgressCb = options?.onProgress;
+    const token = ++this.playToken;
 
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.playbackRate.value = this.rate;
-    src.connect(this.gainNode!);
-    this.source = src;
-    this.startedAt = ctx.currentTime;
-    this.isPlaying = true;
+    const launch = (activeCtx: AudioContext) => {
+      if (token !== this.playToken) return;
+      const src = activeCtx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = this.rate;
+      src.connect(this.gainNode!);
+      this.source = src;
+      this.startedAt = activeCtx.currentTime;
+      this.isPlaying = true;
 
-    src.onended = () => {
-      if (this.source !== src) return;
-      this.source = null;
-      this.isPlaying = false;
-      this.offsetSec = 0;
-      this.stopTick();
-      this.onProgressCb?.(buf.duration, buf.duration, false);
+      src.onended = () => {
+        if (this.source !== src) return;
+        this.source = null;
+        this.isPlaying = false;
+        this.offsetSec = 0;
+        this.stopTick();
+        releasePlaybackKeepAlive('clip');
+        this.onProgressCb?.(buf.duration, buf.duration, false);
+      };
+
+      src.start(0, this.offsetSec);
+      this.startTick();
     };
 
-    src.start(0, this.offsetSec);
-    this.startTick();
+    if (shouldResumeAudioContextState(ctx.state)) {
+      void ensureSharedContextRunning().then((readyCtx) => {
+        if (token !== this.playToken) return;
+        const syncedCtx = this.ensureCtx();
+        launch(readyCtx === syncedCtx ? readyCtx : syncedCtx);
+      });
+    } else {
+      launch(ctx);
+    }
   }
 
   setVolume(vol: number) {
@@ -437,6 +498,7 @@ export class ClipAudioPlayer {
   }
 
   stop() {
+    this.playToken++;
     this.stopTick();
     if (this.source) {
       const s = this.source;
@@ -450,6 +512,7 @@ export class ClipAudioPlayer {
       s.disconnect();
     }
     this.isPlaying = false;
+    releasePlaybackKeepAlive('clip');
   }
 
   private startTick() {

@@ -25,6 +25,12 @@ import {
   splitChunkAtTarget,
 } from '../core/textSegmenter';
 import { DEFAULT_VOICE_ID, getVoiceById } from '../core/voiceRegistry';
+import {
+  installGlobalAudioUnlockListeners,
+  releasePlaybackKeepAlive,
+  unlockAudioEngine,
+  updateMediaSessionState,
+} from '../engines/iosAudioSession';
 import { ClipAudioPlayer, ProgressiveAudioPlayer } from '../engines/progressivePlayer';
 import { edgeProvider, RateLimitError } from '../engines/ttsProvider';
 import type {
@@ -274,6 +280,15 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
             spokenSentenceId = estimateActiveSentenceInChunk(doc, chunk, ratio);
             const sentObj = doc.sentences.find((s) => s.id === spokenSentenceId);
             spokenParagraphId = sentObj?.paragraphId ?? chunk.paragraphIds[0] ?? null;
+          }
+
+          if (state.playerStatus !== snap.status) {
+            const activeVoice = getVoiceById(state.selectedVoiceId);
+            updateMediaSessionState({
+              title: doc?.title || 'Vocalis Studio',
+              artist: activeVoice?.name || 'Microsoft Edge Read Aloud',
+              playing: snap.status === 'playing',
+            });
           }
 
           set({
@@ -637,6 +652,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     settings: DEFAULT_READER_SETTINGS,
 
     bootstrap: async () => {
+      installGlobalAudioUnlockListeners();
       const savedSettings = await loadSettingsFromDb();
       const mergedSettings: ReaderSettings = {
         ...DEFAULT_READER_SETTINGS,
@@ -998,9 +1014,14 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     },
 
     generateAndPlay: async (options) => {
+      const playImmediately = options?.playImmediately ?? true;
+      // MUST unlock synchronously inside the user tap before any await (iOS Safari requirement)
+      unlockAudioEngine(playImmediately ? { keepAliveOwner: 'progressive' } : undefined);
+
       const state = get();
       let doc = getActiveDoc(state);
       if (!doc || doc.chunks.length === 0) {
+        if (playImmediately) releasePlaybackKeepAlive('progressive');
         set({
           notice: {
             type: 'warning',
@@ -1013,6 +1034,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
       try {
         await ensureServiceReady();
       } catch (err) {
+        if (playImmediately) releasePlaybackKeepAlive('progressive');
         set({
           notice: {
             type: 'error',
@@ -1021,8 +1043,6 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         });
         return;
       }
-
-      const playImmediately = options?.playImmediately ?? true;
       const explicitTarget =
         options?.startSentenceId || options?.startParagraphId
           ? { sentenceId: options.startSentenceId, paragraphId: options.startParagraphId }
@@ -1148,8 +1168,12 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     },
 
     playFromParagraph: async (paragraphId) => {
+      unlockAudioEngine({ keepAliveOwner: 'progressive' });
       const doc = getActiveDoc(get());
-      if (!doc) return;
+      if (!doc) {
+        releasePlaybackKeepAlive('progressive');
+        return;
+      }
       const para = doc.paragraphs.find((p) => p.id === paragraphId);
       set({
         selectedParagraphId: paragraphId,
@@ -1159,8 +1183,12 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     },
 
     playFromSentence: async (sentenceId) => {
+      unlockAudioEngine({ keepAliveOwner: 'progressive' });
       const doc = getActiveDoc(get());
-      if (!doc) return;
+      if (!doc) {
+        releasePlaybackKeepAlive('progressive');
+        return;
+      }
       const sent = doc.sentences.find((s) => s.id === sentenceId);
       set({
         selectedSentenceId: sentenceId,
@@ -1172,11 +1200,13 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     readSelectedText: async (selectedText) => {
       const trimmed = selectedText.trim();
       if (!trimmed) return;
+      unlockAudioEngine({ keepAliveOwner: 'clip' });
       const state = get();
 
       try {
         await ensureServiceReady();
       } catch (err) {
+        releasePlaybackKeepAlive('clip');
         set({
           notice: {
             type: 'error',
@@ -1228,6 +1258,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
           },
         });
       } catch (err) {
+        releasePlaybackKeepAlive('clip');
         set({
           selectionClipPlaying: false,
           notice: {
@@ -1249,6 +1280,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
       if (state.playerStatus === 'playing' || state.playerStatus === 'buffering') {
         player.pause();
       } else if (state.playerStatus === 'paused') {
+        unlockAudioEngine({ keepAliveOwner: 'progressive' });
         if (player.hasChunkAudio(state.activeChunkIndex)) {
           player.resume();
           if (!schedulerRunning) {
@@ -1261,6 +1293,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
           });
         }
       } else {
+        unlockAudioEngine({ keepAliveOwner: 'progressive' });
         await get().generateAndPlay({
           startChunkIndex: state.activeChunkIndex,
           playImmediately: true,
@@ -1275,10 +1308,12 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     },
 
     restartDocument: async () => {
+      unlockAudioEngine({ keepAliveOwner: 'progressive' });
       await get().generateAndPlay({ startChunkIndex: 0, playImmediately: true });
     },
 
     skipSentence: async (delta) => {
+      unlockAudioEngine({ keepAliveOwner: 'progressive' });
       const state = get();
       const doc = getActiveDoc(state);
       if (!doc || doc.sentences.length === 0) return;
@@ -1289,6 +1324,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     },
 
     skipParagraph: async (delta) => {
+      unlockAudioEngine({ keepAliveOwner: 'progressive' });
       const state = get();
       const doc = getActiveDoc(state);
       if (!doc || doc.paragraphs.length === 0) return;
@@ -1299,6 +1335,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     },
 
     skipSeconds: (deltaSec) => {
+      unlockAudioEngine({ keepAliveOwner: 'progressive' });
       const state = get();
       const doc = getActiveDoc(state);
       if (!doc) return;
@@ -1317,9 +1354,13 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     },
 
     seekToChunk: async (chunkIndex, offsetSec = 0) => {
+      unlockAudioEngine({ keepAliveOwner: 'progressive' });
       const state = get();
       const doc = getActiveDoc(state);
-      if (!doc || doc.chunks.length === 0) return;
+      if (!doc || doc.chunks.length === 0) {
+        releasePlaybackKeepAlive('progressive');
+        return;
+      }
       const safeIdx = Math.max(0, Math.min(doc.chunks.length - 1, chunkIndex));
       const player = ensurePlayer();
       set({ activeChunkIndex: safeIdx, chunkOffsetSec: offsetSec });
@@ -1374,8 +1415,10 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
       const voice = getVoiceById(voiceId);
       if (!voice) return;
 
+      // MUST unlock synchronously inside the tap handler before any await (iOS Safari requirement)
       clipPlayer.stop();
       ensurePlayer().pause();
+      unlockAudioEngine({ keepAliveOwner: 'clip' });
       set({ previewingVoiceId: voiceId });
 
       try {
@@ -1428,6 +1471,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
           },
         });
       } catch (err) {
+        releasePlaybackKeepAlive('clip');
         set({
           previewingVoiceId: null,
           notice: {
@@ -1646,6 +1690,8 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         set({ comparisonPlayingSlotId: null });
         return;
       }
+
+      unlockAudioEngine({ keepAliveOwner: 'clip' });
 
       // In A/B/C audition mode, preserve relative playback position when switching between voices
       let startRatio = seekRatio;

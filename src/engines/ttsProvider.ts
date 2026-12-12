@@ -1,6 +1,7 @@
 import { validatePcmAudio } from '../core/audioEncoder';
 import { buildAudioCacheKey } from '../core/textNormalizer';
 import { getVoiceById, VOICE_CATALOG } from '../core/voiceRegistry';
+import { decodeAudioDataSafe } from './iosAudioSession';
 import type {
   EngineId,
   ServiceStage,
@@ -165,37 +166,29 @@ export class EdgeReadAloudProvider {
         throw new Error('Speech service returned an empty response.');
       }
 
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
-      try {
-        const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
-        const pcm = new Float32Array(decoded.getChannelData(0));
-        const validation = validatePcmAudio(pcm, decoded.sampleRate);
-        if (!validation.valid) {
-          throw new Error(`Invalid audio response: ${validation.reason}`);
-        }
-
-        const generationMs = performance.now() - start;
-        const cacheKey = buildAudioCacheKey({
-          normalizedText: params.text,
-          engine: this.id,
-          modelVersion: this.getModelVersion(),
-          voiceId: params.voiceId,
-          speed,
-        });
-
-        return {
-          pcm,
-          sampleRate: decoded.sampleRate,
-          durationSec: validation.durationSec,
-          generationMs,
-          cacheKey,
-        };
-      } finally {
-        await ctx.close();
+      const decoded = await decodeAudioDataSafe(arrayBuffer);
+      const pcm = new Float32Array(decoded.getChannelData(0));
+      const validation = validatePcmAudio(pcm, decoded.sampleRate);
+      if (!validation.valid) {
+        throw new Error(`Invalid audio response: ${validation.reason}`);
       }
+
+      const generationMs = performance.now() - start;
+      const cacheKey = buildAudioCacheKey({
+        normalizedText: params.text,
+        engine: this.id,
+        modelVersion: this.getModelVersion(),
+        voiceId: params.voiceId,
+        speed,
+      });
+
+      return {
+        pcm,
+        sampleRate: decoded.sampleRate,
+        durationSec: validation.durationSec,
+        generationMs,
+        cacheKey,
+      };
     });
 
     this.requestTail = run.then(

@@ -487,3 +487,70 @@ test('Vercel serverless API handlers enforce HTTP methods and return valid statu
   );
   assert.equal(resBadVoice.statusCode, 400);
 });
+
+test('iOS audio session helpers detect Apple touch devices, interrupted states, and build valid silent WAV', async () => {
+  const {
+    buildSilentWavBytes,
+    isAppleTouchDevice,
+    shouldResumeAudioContextState,
+  } = await import('../engines/iosAudioSession');
+
+  // iPhone 15 Pro Safari UA
+  assert.equal(
+    isAppleTouchDevice(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+      'iPhone',
+      5
+    ),
+    true
+  );
+  // iPadOS desktop-class Safari (reports Macintosh + touch points)
+  assert.equal(
+    isAppleTouchDevice(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+      'MacIntel',
+      5
+    ),
+    true
+  );
+  // Android Chrome & Desktop Chrome should not trigger iOS keep-alive path
+  assert.equal(
+    isAppleTouchDevice(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36',
+      'Linux armv8l',
+      5
+    ),
+    false
+  );
+  assert.equal(
+    isAppleTouchDevice(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      'MacIntel',
+      0
+    ),
+    false
+  );
+
+  // iOS Safari non-standard "interrupted" state must trigger resume
+  assert.equal(shouldResumeAudioContextState('suspended'), true);
+  assert.equal(shouldResumeAudioContextState('interrupted'), true);
+  assert.equal(shouldResumeAudioContextState('running'), false);
+  assert.equal(shouldResumeAudioContextState('closed'), false);
+
+  // Silent WAV keep-alive buffer must be a genuine RIFF/WAVE file with all-zero PCM samples
+  const silentWav = buildSilentWavBytes(0.5, 8000);
+  const header = verifyWavHeader(silentWav);
+  assert.equal(header.valid, true);
+  assert.equal(header.sampleRate, 8000);
+  assert.equal(header.channels, 1);
+  assert.ok(Math.abs(header.durationSec - 0.5) < 0.01);
+  const decoded = decodeWavToPcmFloat32(silentWav);
+  assert.equal(decoded.pcm.length, 4000);
+  let maxAbs = 0;
+  for (let i = 0; i < decoded.pcm.length; i++) {
+    const a = Math.abs(decoded.pcm[i]);
+    if (a > maxAbs) maxAbs = a;
+  }
+  assert.equal(maxAbs, 0);
+});
+

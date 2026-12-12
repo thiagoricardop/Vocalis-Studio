@@ -9,6 +9,7 @@ import {
   verifyWavHeader,
 } from '../core/audioEncoder';
 import { getVoiceById } from '../core/voiceRegistry';
+import { decodeAudioDataSafe } from '../engines/iosAudioSession';
 import { useVocalisStore } from '../store/useVocalisStore';
 import { cn, formatBytes, formatDuration, sanitizeFilename } from '../utils/format';
 
@@ -29,18 +30,10 @@ interface ExportVerificationRecord {
 
 async function verifyAudioByDecoding(bytes: Uint8Array): Promise<{ ok: boolean; durationSec: number; sampleRate: number }> {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    const ctx = new AudioCtx();
-    try {
-      const copy = new Uint8Array(bytes.length);
-      copy.set(bytes);
-      const decoded = await ctx.decodeAudioData(copy.buffer);
-      return { ok: decoded.duration > 0.05, durationSec: decoded.duration, sampleRate: decoded.sampleRate };
-    } finally {
-      await ctx.close();
-    }
+    const copy = new Uint8Array(bytes.length);
+    copy.set(bytes);
+    const decoded = await decodeAudioDataSafe(copy.buffer);
+    return { ok: decoded.duration > 0.05, durationSec: decoded.duration, sampleRate: decoded.sampleRate };
   } catch {
     return { ok: false, durationSec: 0, sampleRate: 0 };
   }
