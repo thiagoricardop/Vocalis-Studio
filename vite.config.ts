@@ -4,11 +4,50 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+function resolveSiteOrigin(): string | null {
+  const candidates = [
+    process.env.SITE_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    process.env.VERCEL_URL,
+  ];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    if (/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(trimmed)) continue;
+    const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const parsed = new URL(withProtocol);
+      return parsed.origin;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 export default defineConfig(() => {
+  const siteOrigin = resolveSiteOrigin();
+
   return {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'inject-social-meta-origin',
+        apply: 'build',
+        transformIndexHtml(html: string) {
+          if (!siteOrigin) return html;
+          const absoluteOgImage = `${siteOrigin}/og-image.png`;
+          const canonicalUrl = `${siteOrigin}/`;
+          const withAbsoluteImage = html
+            .replaceAll('content="/og-image.png"', `content="${absoluteOgImage}"`)
+            .replaceAll('"image": "/og-image.png"', `"image": "${absoluteOgImage}",\n        "url": "${canonicalUrl}"`);
+          return withAbsoluteImage.replace(
+            '<meta property="og:type" content="website" />',
+            `<link rel="canonical" href="${canonicalUrl}" />\n    <meta property="og:url" content="${canonicalUrl}" />\n    <meta property="og:type" content="website" />`
+          );
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
