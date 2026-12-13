@@ -22,13 +22,7 @@ interface ComparisonLabViewProps {
 }
 
 function triggerDownload(bytes: Uint8Array, mime: string, filename: string) {
-  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  useVocalisStore.getState().presentDownload(bytes, mime, filename);
 }
 
 export function ComparisonLabView({ onOpenMobileMenu }: ComparisonLabViewProps) {
@@ -98,12 +92,7 @@ export function ComparisonLabView({ onOpenMobileMenu }: ComparisonLabViewProps) 
       zip.file(`${base}.mp3`, mp3);
     }
     const blob = await zip.generateAsync({ type: 'blob' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'vocalis-voice-comparison.zip';
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    useVocalisStore.getState().presentDownload(blob, 'application/zip', 'vocalis-voice-comparison.zip');
   };
 
   const wordCount = comparisonText.trim().split(/\s+/).filter(Boolean).length;

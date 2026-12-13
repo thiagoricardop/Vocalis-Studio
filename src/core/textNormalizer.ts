@@ -1,6 +1,6 @@
 import type { AcademicOptions } from '../types';
 
-export const PREPROCESSING_VERSION = '1.0.0';
+export const PREPROCESSING_VERSION = '1.1.0';
 
 export const DEFAULT_ACADEMIC_OPTIONS: AcademicOptions = {
   skipReferences: false,
@@ -46,6 +46,62 @@ const MATH_SYMBOLS: Array<[RegExp, string]> = [
 ];
 
 /**
+ * Strips Markdown syntax (#, ##, **, *, __, _, `, ~~, links, images, quotes,
+ * horizontal rules, fenced code markers) so formatting characters are never
+ * shown raw or spoken aloud by TTS, while preserving snake_case identifiers and
+ * arithmetic operators like `2 * 3`.
+ */
+export function stripMarkdownFormatting(input: string): string {
+  let text = input.replace(/\r\n/g, '\n');
+
+  // Remove fenced code block delimiter lines (```lang / ~~~) without dropping code body
+  text = text.replace(/^[ \t]*(?:```+|~~~+)[^\n]*$/gm, '');
+
+  // Remove standalone horizontal rules (---, ***, ___)
+  text = text.replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, '');
+
+  // Strip leading Markdown heading markers (# through ######) and optional closing hashes
+  text = text.replace(/^[ \t]*#{1,6}(?:[ \t]+|(?=[A-Za-z\u00C0-\u024F]))(.+?)[ \t]*#*[ \t]*$/gm, '$1');
+
+  // Strip leading blockquote markers
+  text = text.replace(/^[ \t]*>[ \t]?/gm, '');
+
+  // Strip unordered list bullets at start of lines (-, *, +, •)
+  text = text.replace(/^[ \t]*[-*+•][ \t]+/gm, '');
+
+  // Markdown images ![alt](url) -> alt
+  text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1');
+
+  // Markdown links [label](url) -> label
+  text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+
+  // Inline code `snippet` -> snippet
+  text = text.replace(/`+([^`]+)`+/g, '$1');
+
+  // Bold + italic ***text*** or ___text___
+  text = text.replace(/\*\*\*([\s\S]+?)\*\*\*/g, '$1');
+  text = text.replace(/(^|[^\w])___([\s\S]+?)___(?=$|[^\w])/g, '$1$2');
+
+  // Bold **text** or __text__
+  text = text.replace(/\*\*([\s\S]+?)\*\*/g, '$1');
+  text = text.replace(/(^|[^\w])__([\s\S]+?)__(?=$|[^\w])/g, '$1$2');
+
+  // Strikethrough ~~text~~
+  text = text.replace(/~~([\s\S]+?)~~/g, '$1');
+
+  // Italic *text* (only when non-space inside so arithmetic like 2 * 3 stays intact)
+  text = text.replace(/(^|[\s([{"'—–-])\*([^*\s](?:[^*]*?[^*\s])?)\*(?=$|[\s.,!?;:)\]}"'—–-])/g, '$1$2');
+
+  // Italic _text_ (at non-word boundaries so snake_case_identifiers stay intact)
+  text = text.replace(/(^|[\s([{"'—–-])_([^_\s](?:[^_]*?[^_\s])?)_(?=$|[\s.,!?;:)\]}"'—–-])/g, '$1$2');
+
+  // Clean any leftover stray double/triple asterisks from unclosed bold markers
+  text = text.replace(/\*{2,}/g, '');
+
+  return text;
+}
+
+/**
  * Normalizes prose for natural neural TTS pronunciation while preserving
  * technical meaning and never silently truncating content.
  */
@@ -53,14 +109,14 @@ export function normalizeTextForSpeech(
   input: string,
   options: AcademicOptions = DEFAULT_ACADEMIC_OPTIONS
 ): string {
-  let text = input;
+  let text = stripMarkdownFormatting(input);
 
   // Normalize line endings and unicode quotation marks / dashes
   text = text
     .replace(/\r\n/g, '\n')
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
-    .replace(/\u2014/g, ' — ')
+    .replace(/\u2014/g, ', ')
     .replace(/\u2013/g, ' to ')
     .replace(/\u00A0/g, ' ');
 

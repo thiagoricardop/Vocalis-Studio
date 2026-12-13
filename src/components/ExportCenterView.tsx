@@ -148,12 +148,7 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
         }
         const blob = await zip.generateAsync({ type: 'blob' });
         const filename = `${sanitizeFilename(customFilename || doc.title)}-chapters.zip`;
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        useVocalisStore.getState().presentDownload(blob, 'application/zip', filename);
 
         setHistory((prev) => [
           {
@@ -206,14 +201,7 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
 
       const decodeCheck = await verifyAudioByDecoding(bytes);
       const filename = `${sanitizeFilename(customFilename || doc.title)}.${format}`;
-
-      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      useVocalisStore.getState().presentDownload(bytes, mime, filename);
 
       setHistory((prev) => [
         {

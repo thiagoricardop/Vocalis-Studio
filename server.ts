@@ -5,7 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   EDGE_STATUS_PAYLOAD,
+  isAbortError,
   isRateLimitErrorMessage,
+  isTimeoutErrorMessage,
   synthesizeEdgeWithRetry,
   validateEdgeSynthesisInput,
 } from './api/tts/edge.ts';
@@ -38,6 +40,14 @@ async function startServer() {
       return;
     }
 
+    const abortController = new AbortController();
+    const onResponseClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onResponseClose);
+
     const startMs = performance.now();
     try {
       const mp3Buffer = await synthesizeEdgeWithRetry({
@@ -45,7 +55,12 @@ async function startServer() {
         voice: validated.voice,
         lang: validated.lang,
         rate: validated.rate,
+        signal: abortController.signal,
       });
+
+      if (res.writableEnded || abortController.signal.aborted) {
+        return;
+      }
 
       const elapsedMs = Math.round(performance.now() - startMs);
       res.setHeader('Content-Type', 'audio/mpeg');
@@ -55,18 +70,28 @@ async function startServer() {
       res.setHeader('Cache-Control', 'no-store');
       res.status(200).send(mp3Buffer);
     } catch (err) {
+      if (isAbortError(err) || res.writableEnded || abortController.signal.aborted) {
+        return;
+      }
       const rawMessage = err instanceof Error ? err.message : 'Speech synthesis failed.';
       console.error('[server] /api/tts/edge synthesis error:', rawMessage);
-      const status = isRateLimitErrorMessage(rawMessage) ? 429 : 502;
+      const isRateLimit = isRateLimitErrorMessage(rawMessage);
+      const isTimeout = isTimeoutErrorMessage(rawMessage);
+      const status = isRateLimit ? 429 : isTimeout ? 504 : 502;
       if (status === 429) {
         res.setHeader('Retry-After', '2');
+      } else if (status === 504) {
+        res.setHeader('Retry-After', '1');
       }
       res.status(status).json({
-        error:
-          status === 429
-            ? 'Speech service is temporarily busy. Please wait a moment and try again.'
+        error: isRateLimit
+          ? 'Speech service is temporarily busy. Please wait a moment and try again.'
+          : isTimeout
+            ? 'Speech service took too long to respond. Retrying shortly.'
             : 'Unable to synthesize speech right now. Please try again shortly.',
       });
+    } finally {
+      res.off('close', onResponseClose);
     }
   });
 

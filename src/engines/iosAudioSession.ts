@@ -8,6 +8,13 @@ interface NavigatorWithAudioSession extends Navigator {
   audioSession?: NavigatorAudioSession;
 }
 
+type PitchPreservingAudioElement = HTMLAudioElement & {
+  playsInline?: boolean;
+  preservesPitch?: boolean;
+  webkitPreservesPitch?: boolean;
+  mozPreservesPitch?: boolean;
+};
+
 /**
  * Pure helper to detect iOS / iPadOS devices (including iPadOS desktop-class Safari
  * which reports "Macintosh" with touch points > 1).
@@ -38,8 +45,8 @@ export function shouldResumeAudioContextState(state: string): boolean {
 
 /**
  * Generates a valid, spec-compliant 16-bit mono RIFF/WAVE silent buffer.
- * Used on iOS to switch CoreAudio's AVAudioSession from "ambient" (muted by the
- * iPhone Silent Mode / Action Button) into "playback" (audible at full media volume).
+ * Used to synchronously prime HTML5 <audio> elements during a user tap and to
+ * keep the iOS background playback session alive across multi-chunk buffering.
  */
 export function buildSilentWavBytes(durationSec = 0.5, sampleRate = 8000): Uint8Array {
   const sampleCount = Math.max(80, Math.round(durationSec * sampleRate));
@@ -48,11 +55,11 @@ export function buildSilentWavBytes(durationSec = 0.5, sampleRate = 8000): Uint8
 
 let sharedCtx: AudioContext | null = null;
 let silentWavUrl: string | null = null;
-let keepAliveAudioEl: HTMLAudioElement | null = null;
-let htmlAudioUnlocked = false;
-let webAudioUnlocked = false;
+let primaryAudioEl: PitchPreservingAudioElement | null = null;
+let clipAudioEl: PitchPreservingAudioElement | null = null;
+let primaryUnlocked = false;
+let clipUnlocked = false;
 let globalListenersInstalled = false;
-const activeKeepAliveOwners = new Set<string>();
 
 function getAudioContextConstructor(): typeof AudioContext {
   const AudioCtx =
@@ -65,7 +72,7 @@ function getAudioContextConstructor(): typeof AudioContext {
 }
 
 /**
- * Tells iOS 17+ Safari / WebKit to route Web Audio through the "playback" audio session
+ * Tells iOS 17+ Safari / WebKit to route audio through the "playback" audio session
  * instead of "ambient", so speech plays cleanly even when the iPhone is in Silent Mode.
  */
 export function setPreferredAudioSessionPlayback(): void {
@@ -81,218 +88,238 @@ export function setPreferredAudioSessionPlayback(): void {
 }
 
 /**
- * Returns the single shared AudioContext used across playback and MP3 decoding.
- * Sharing one context prevents iOS Safari from interrupting active playback when
- * decoding new chunks or hitting WebKit's concurrent AudioContext limit.
+ * Returns the single shared AudioContext used for audio decoding when OfflineAudioContext
+ * is unavailable.
  */
 export function getSharedAudioContext(): AudioContext {
   setPreferredAudioSessionPlayback();
   if (!sharedCtx || sharedCtx.state === 'closed') {
     const AudioCtx = getAudioContextConstructor();
     sharedCtx = new AudioCtx();
-    sharedCtx.addEventListener('statechange', () => {
-      if (sharedCtx?.state === 'running') {
-        webAudioUnlocked = true;
-      }
-    });
   }
   return sharedCtx;
 }
 
-function getOrCreateKeepAliveAudio(): HTMLAudioElement | null {
-  if (typeof document === 'undefined' || typeof URL === 'undefined') return null;
-  if (!keepAliveAudioEl) {
+export function getSilentWavUrl(): string {
+  if (!silentWavUrl) {
     const wavBytes = buildSilentWavBytes(0.5, 8000);
     const wavBuffer = new ArrayBuffer(wavBytes.byteLength);
     new Uint8Array(wavBuffer).set(wavBytes);
     const blob = new Blob([wavBuffer], { type: 'audio/wav' });
     silentWavUrl = URL.createObjectURL(blob);
-
-    const audio = document.createElement('audio');
-    audio.src = silentWavUrl;
-    audio.loop = true;
-    audio.muted = false;
-    audio.volume = 1;
-    audio.preload = 'auto';
-    audio.setAttribute('playsinline', 'true');
-    audio.setAttribute('webkit-playsinline', 'true');
-    (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
-    keepAliveAudioEl = audio;
   }
-  return keepAliveAudioEl;
+  return silentWavUrl;
 }
 
-function playSilentWebAudioPulse(ctx: AudioContext): void {
+export function configurePreservesPitch(audio: HTMLAudioElement): void {
+  const el = audio as PitchPreservingAudioElement;
   try {
-    const silentBuffer = ctx.createBuffer(1, 1, Math.min(48000, Math.max(8000, ctx.sampleRate || 22050)));
-    const source = ctx.createBufferSource();
-    source.buffer = silentBuffer;
-    source.connect(ctx.destination);
-    source.start(0);
-    source.onended = () => {
-      try {
-        source.disconnect();
-      } catch {
-        // Ignore cleanup errors
-      }
-    };
+    el.preservesPitch = true;
+    el.webkitPreservesPitch = true;
+    el.mozPreservesPitch = true;
   } catch {
-    // Ignore if context is not ready yet
+    // Ignore read-only implementations
   }
+}
+
+function createPersistentAudioElement(role: 'primary' | 'clip'): PitchPreservingAudioElement {
+  const audio = document.createElement('audio') as PitchPreservingAudioElement;
+  audio.preload = 'auto';
+  audio.muted = false;
+  audio.loop = false;
+  audio.setAttribute('playsinline', 'true');
+  audio.setAttribute('webkit-playsinline', 'true');
+  audio.setAttribute('x-webkit-airplay', 'allow');
+  audio.dataset.vocalisRole = role;
+  audio.dataset.vocalisState = 'idle';
+  audio.playsInline = true;
+  configurePreservesPitch(audio);
+  return audio;
 }
 
 /**
- * MUST be invoked synchronously inside a user tap/click handler (before any `await`).
- * Unlocks WebKit's Web Audio graph and switches iOS CoreAudio into "playback" mode
- * so speech is audible even when the iPhone 15 Pro Silent Action Button is enabled.
+ * Single persistent <audio playsinline> element for document playback.
+ * Reusing one element lets iOS Safari and Android Chrome continue playing
+ * seamlessly across chunks when the screen is locked or the browser is backgrounded.
  */
-export function unlockAudioEngine(options?: { keepAliveOwner?: string }): AudioContext | null {
-  if (typeof window === 'undefined') return null;
+export function getPrimaryAudioElement(): HTMLAudioElement {
+  if (!primaryAudioEl) {
+    primaryAudioEl = createPersistentAudioElement('primary');
+  }
+  return primaryAudioEl;
+}
 
-  setPreferredAudioSessionPlayback();
+/**
+ * Single persistent <audio playsinline> element for voice previews,
+ * "Read selection", and Voice Comparison Lab auditions.
+ */
+export function getClipAudioElement(): HTMLAudioElement {
+  if (!clipAudioEl) {
+    clipAudioEl = createPersistentAudioElement('clip');
+  }
+  return clipAudioEl;
+}
 
-  let ctx: AudioContext | null = null;
-  try {
-    ctx = getSharedAudioContext();
-    if (shouldResumeAudioContextState(ctx.state)) {
-      void ctx.resume().catch(() => {
-        // Will retry on next user gesture
-      });
-    }
-    if (!webAudioUnlocked || ctx.state !== 'running') {
-      playSilentWebAudioPulse(ctx);
-      if (ctx.state === 'running') {
-        webAudioUnlocked = true;
-      }
-    }
-  } catch {
-    return null;
+/**
+ * Synchronously primes an <audio> element during a user tap/click handler BEFORE
+ * any `await` (network fetch / IndexedDB). Once primed inside the user gesture,
+ * iOS Safari permits swapping `.src` to the synthesized speech Blob after async
+ * generation AND allows background/lock-screen playback.
+ */
+function primeElementSynchronously(
+  el: PitchPreservingAudioElement,
+  keepSilentLoopPlaying: boolean
+): void {
+  const state = el.dataset.vocalisState;
+  if (state === 'playing-real') {
+    return;
   }
 
-  if (options?.keepAliveOwner) {
-    activeKeepAliveOwners.add(options.keepAliveOwner);
+  const silentUrl = getSilentWavUrl();
+  el.loop = true;
+  el.muted = false;
+  if (el.src !== silentUrl) {
+    el.src = silentUrl;
   }
+  el.dataset.vocalisState = keepSilentLoopPlaying ? 'primed' : 'unlocking';
 
-  // On iPhone / iPad, play our silent looping <audio playsinline> element synchronously
-  // during the user gesture so AVAudioSession switches to .playback (even in WKWebView /
-  // iOS Chrome or when Silent Mode is on).
-  if (isAppleTouchDevice()) {
-    const audioEl = getOrCreateKeepAliveAudio();
-    if (audioEl) {
-      const shouldKeepRunning = activeKeepAliveOwners.size > 0;
-      if (shouldKeepRunning || !htmlAudioUnlocked) {
-        const playPromise = audioEl.play();
-        if (playPromise && typeof playPromise.then === 'function') {
-          playPromise
-            .then(() => {
-              htmlAudioUnlocked = true;
-              if (activeKeepAliveOwners.size === 0) {
-                audioEl.pause();
-                audioEl.currentTime = 0;
-              }
-            })
-            .catch(() => {
-              // Autoplay blocked outside user gesture — will succeed on next tap
-            });
-        } else {
-          htmlAudioUnlocked = true;
-          if (!shouldKeepRunning) {
-            audioEl.pause();
+  const markUnlocked = () => {
+    if (el === primaryAudioEl) primaryUnlocked = true;
+    if (el === clipAudioEl) clipUnlocked = true;
+  };
+
+  const playPromise = el.play();
+  if (playPromise && typeof playPromise.then === 'function') {
+    playPromise
+      .then(() => {
+        markUnlocked();
+        // If this was only a background pre-unlock tap (not an active play request),
+        // pause immediately so we don't occupy the Lock Screen media slot while idle.
+        if (el.dataset.vocalisState === 'unlocking') {
+          el.pause();
+          el.loop = false;
+          el.dataset.vocalisState = 'idle';
+          try {
+            el.currentTime = 0;
+          } catch {
+            // ignore
           }
         }
-      }
+      })
+      .catch(() => {
+        if (el.dataset.vocalisState === 'unlocking') {
+          el.dataset.vocalisState = 'idle';
+        }
+      });
+  } else {
+    markUnlocked();
+    if (!keepSilentLoopPlaying && el.dataset.vocalisState === 'unlocking') {
+      el.pause();
+      el.loop = false;
+      el.dataset.vocalisState = 'idle';
     }
   }
-
-  return ctx;
 }
 
 /**
- * Keeps iOS in media playback audio session while an audio engine is actively playing or buffering.
+ * MUST be called synchronously inside a user tap/click handler before any `await`.
  */
-export function acquirePlaybackKeepAlive(owner: string): void {
-  activeKeepAliveOwners.add(owner);
+export function unlockAudioEngine(options?: {
+  keepAliveOwner?: 'progressive' | 'clip';
+}): void {
+  if (typeof window === 'undefined') return;
+
   setPreferredAudioSessionPlayback();
-  if (!isAppleTouchDevice()) return;
-  const audioEl = getOrCreateKeepAliveAudio();
-  if (audioEl && audioEl.paused) {
-    void audioEl.play().catch(() => {
-      // May require user gesture if triggered asynchronously after lock screen
-    });
-  }
-}
 
-/**
- * Releases a playback keep-alive owner; pauses the iOS silent channel when nothing is playing.
- */
-export function releasePlaybackKeepAlive(owner: string): void {
-  activeKeepAliveOwners.delete(owner);
-  if (activeKeepAliveOwners.size > 0) return;
-  if (keepAliveAudioEl && !keepAliveAudioEl.paused) {
-    keepAliveAudioEl.pause();
-    try {
-      keepAliveAudioEl.currentTime = 0;
-    } catch {
-      // Ignore seek errors on unbuffered element
+  // Warm shared AudioContext for decoding without blocking playback
+  try {
+    const ctx = getSharedAudioContext();
+    if (shouldResumeAudioContextState(ctx.state)) {
+      void ctx.resume().catch(() => {});
+    }
+  } catch {
+    // Web Audio not required for HTMLAudio playback
+  }
+
+  if (options?.keepAliveOwner === 'progressive') {
+    primeElementSynchronously(getPrimaryAudioElement() as PitchPreservingAudioElement, true);
+  } else if (options?.keepAliveOwner === 'clip') {
+    primeElementSynchronously(getClipAudioElement() as PitchPreservingAudioElement, true);
+  } else {
+    if (!primaryUnlocked) {
+      primeElementSynchronously(getPrimaryAudioElement() as PitchPreservingAudioElement, false);
+    }
+    if (!clipUnlocked) {
+      primeElementSynchronously(getClipAudioElement() as PitchPreservingAudioElement, false);
     }
   }
 }
 
 /**
- * Ensures the shared AudioContext is resumed before reading `ctx.currentTime`
- * or calling `source.start()`, with a short timeout so UI never hangs indefinitely
- * if the browser requires a fresh tap.
+ * Pauses an audio element cleanly if it was only holding a pre-playback silent prime.
  */
-export async function ensureSharedContextRunning(timeoutMs = 350): Promise<AudioContext> {
-  const ctx = getSharedAudioContext();
-  if (shouldResumeAudioContextState(ctx.state)) {
-    try {
-      await Promise.race([
-        ctx.resume(),
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, timeoutMs);
-        }),
-      ]);
-    } catch {
-      // Proceed and let caller inspect ctx.state
-    }
+export function releasePlaybackKeepAlive(owner: 'progressive' | 'clip'): void {
+  const el = owner === 'progressive' ? primaryAudioEl : clipAudioEl;
+  if (!el) return;
+  if (el.dataset.vocalisState === 'primed' || el.dataset.vocalisState === 'buffering-keepalive') {
+    el.pause();
+    el.loop = false;
+    el.dataset.vocalisState = 'idle';
   }
-  return ctx;
 }
 
 /**
- * Decodes MP3 / WAV ArrayBuffer using the single shared AudioContext without creating
- * or closing throwaway contexts (which disrupts iOS Safari's active audio session).
+ * Decodes MP3 / WAV ArrayBuffer into an AudioBuffer.
+ * Prefers OfflineAudioContext because it does not depend on hardware audio output
+ * and continues decoding cleanly on iOS even when the screen is locked in the background.
  */
 export async function decodeAudioDataSafe(arrayBuffer: ArrayBuffer): Promise<AudioBuffer> {
-  const ctx = getSharedAudioContext();
-  const copy = arrayBuffer.slice(0);
-  return new Promise<AudioBuffer>((resolve, reject) => {
-    let settled = false;
-    const onSuccess = (decoded: AudioBuffer) => {
-      if (settled) return;
-      settled = true;
-      resolve(decoded);
-    };
-    const onError = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      reject(err instanceof Error ? err : new Error('Failed to decode audio data.'));
-    };
-
-    try {
-      const maybePromise = ctx.decodeAudioData(copy, onSuccess, onError);
-      if (maybePromise && typeof maybePromise.then === 'function') {
-        maybePromise.then(onSuccess, onError);
+  const decodeWithContext = (ctx: BaseAudioContext, bytes: ArrayBuffer): Promise<AudioBuffer> => {
+    return new Promise<AudioBuffer>((resolve, reject) => {
+      let settled = false;
+      const onSuccess = (decoded: AudioBuffer) => {
+        if (settled) return;
+        settled = true;
+        resolve(decoded);
+      };
+      const onError = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(err instanceof Error ? err : new Error('Failed to decode audio data.'));
+      };
+      try {
+        const maybePromise = ctx.decodeAudioData(bytes, onSuccess, onError);
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(onSuccess, onError);
+        }
+      } catch (err) {
+        onError(err);
       }
-    } catch (err) {
-      onError(err);
+    });
+  };
+
+  const OfflineCtx =
+    typeof window !== 'undefined'
+      ? window.OfflineAudioContext ||
+        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+          .webkitOfflineAudioContext
+      : undefined;
+
+  if (OfflineCtx) {
+    try {
+      const offline = new OfflineCtx(1, 1, 24000);
+      return await decodeWithContext(offline, arrayBuffer.slice(0));
+    } catch {
+      // Fallback to shared live AudioContext
     }
-  });
+  }
+
+  const ctx = getSharedAudioContext();
+  return decodeWithContext(ctx, arrayBuffer.slice(0));
 }
 
 /**
- * Updates iOS Lock Screen / Dynamic Island / Control Center metadata when supported.
+ * Updates iOS Lock Screen / Dynamic Island / Control Center / Android Media Notification metadata.
  */
 export function updateMediaSessionState(info: {
   title: string;
@@ -306,6 +333,10 @@ export function updateMediaSessionState(info: {
         title: info.title || 'Vocalis Studio',
         artist: info.artist || 'Microsoft Edge Read Aloud',
         album: 'Vocalis Studio',
+        artwork: [
+          { src: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' },
+          { src: '/icon-512.png', sizes: '512x512', type: 'image/png' },
+        ],
       });
     }
     navigator.mediaSession.playbackState = info.playing ? 'playing' : 'paused';
@@ -314,25 +345,64 @@ export function updateMediaSessionState(info: {
   }
 }
 
+export function updateMediaSessionPosition(params: {
+  duration: number;
+  position: number;
+  playbackRate: number;
+}): void {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  if (typeof navigator.mediaSession.setPositionState !== 'function') return;
+  if (!Number.isFinite(params.duration) || params.duration <= 0) return;
+  const safePos = Math.max(0, Math.min(params.duration, params.position));
+  const safeRate = Math.max(0.5, Math.min(3.0, params.playbackRate || 1));
+  try {
+    navigator.mediaSession.setPositionState({
+      duration: params.duration,
+      position: safePos,
+      playbackRate: safeRate,
+    });
+  } catch {
+    // Ignore if browser rejects transient position state
+  }
+}
+
+export function registerMediaSessionHandlers(handlers: {
+  onPlay?: () => void;
+  onPause?: () => void;
+  onStop?: () => void;
+  onSeekBackward?: () => void;
+  onSeekForward?: () => void;
+  onPreviousTrack?: () => void;
+  onNextTrack?: () => void;
+}): void {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  const bind = (action: MediaSessionAction, fn?: () => void) => {
+    try {
+      navigator.mediaSession.setActionHandler(action, fn ?? null);
+    } catch {
+      // Action unsupported on this browser
+    }
+  };
+  bind('play', handlers.onPlay);
+  bind('pause', handlers.onPause);
+  bind('stop', handlers.onStop);
+  bind('seekbackward', handlers.onSeekBackward);
+  bind('seekforward', handlers.onSeekForward);
+  bind('previoustrack', handlers.onPreviousTrack);
+  bind('nexttrack', handlers.onNextTrack);
+}
+
 /**
  * Installs lightweight global first-gesture listeners so any early tap on iPhone/iPad
- * pre-unlocks Web Audio before the user even hits Play or Preview.
+ * pre-unlocks our persistent audio elements before the user even taps Play or Preview.
  */
 export function installGlobalAudioUnlockListeners(): void {
   if (typeof window === 'undefined' || globalListenersInstalled) return;
   globalListenersInstalled = true;
 
   const handleGesture = () => {
-    const needsUnlock =
-      !sharedCtx ||
-      shouldResumeAudioContextState(sharedCtx.state) ||
-      !webAudioUnlocked ||
-      (isAppleTouchDevice() && !htmlAudioUnlocked);
-
-    if (needsUnlock) {
+    if (!primaryUnlocked || !clipUnlocked) {
       unlockAudioEngine();
-    } else if (isAppleTouchDevice() && activeKeepAliveOwners.size > 0 && keepAliveAudioEl?.paused) {
-      void keepAliveAudioEl.play().catch(() => {});
     }
   };
 
@@ -340,14 +410,4 @@ export function installGlobalAudioUnlockListeners(): void {
   window.addEventListener('touchend', handleGesture, { capture: true, passive: true });
   window.addEventListener('pointerdown', handleGesture, { capture: true, passive: true });
   window.addEventListener('click', handleGesture, { capture: true, passive: true });
-  window.addEventListener('keydown', handleGesture, { capture: true, passive: true });
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && sharedCtx) {
-      if (activeKeepAliveOwners.size > 0 && shouldResumeAudioContextState(sharedCtx.state)) {
-        setPreferredAudioSessionPlayback();
-        void sharedCtx.resume().catch(() => {});
-      }
-    }
-  });
 }

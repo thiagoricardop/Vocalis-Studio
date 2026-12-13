@@ -27,12 +27,18 @@ import {
 import { DEFAULT_VOICE_ID, getVoiceById } from '../core/voiceRegistry';
 import {
   installGlobalAudioUnlockListeners,
+  registerMediaSessionHandlers,
   releasePlaybackKeepAlive,
   unlockAudioEngine,
   updateMediaSessionState,
 } from '../engines/iosAudioSession';
 import { ClipAudioPlayer, ProgressiveAudioPlayer } from '../engines/progressivePlayer';
 import { edgeProvider, RateLimitError } from '../engines/ttsProvider';
+import {
+  createDownloadableFile,
+  type ReadyDownloadFile,
+  triggerAnchorDownload,
+} from '../utils/download';
 import type {
   ComparisonSlot,
   DocumentBookmark,
@@ -128,6 +134,7 @@ export interface VocalisState {
   workspaceMode: 'reader' | 'editor';
   chapterSidebarOpen: boolean;
   notice: { type: 'info' | 'success' | 'warning' | 'error'; message: string } | null;
+  readyDownload: ReadyDownloadFile | null;
 
   // Voice & Service State
   selectedVoiceId: string;
@@ -180,6 +187,8 @@ export interface VocalisState {
   toggleChapterSidebar: () => void;
   setNotice: (notice: VocalisState['notice']) => void;
   clearNotice: () => void;
+  presentDownload: (bytesOrBlob: Uint8Array | Blob, mime: string, filename: string) => ReadyDownloadFile;
+  clearReadyDownload: () => void;
 
   // Settings & Theme
   updateSettings: (partial: Partial<ReaderSettings>) => void;
@@ -489,6 +498,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         let sampleRate: number;
         let durationSec: number;
         let generationMs: number;
+        let mp3Bytes: Uint8Array | undefined;
 
         if (existingRam) {
           pcm = existingRam.pcm;
@@ -511,6 +521,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
           sampleRate = result.sampleRate;
           durationSec = result.durationSec;
           generationMs = result.generationMs;
+          mp3Bytes = result.mp3Bytes;
 
           void saveAudioChunkToDb({
             cacheKey: result.cacheKey,
@@ -524,7 +535,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
 
         if (abortCtrl.signal.aborted || runToken !== schedulerRunToken) return;
 
-        player.registerChunkAudio(nextIdx, pcm, sampleRate);
+        player.registerChunkAudio(nextIdx, pcm, sampleRate, mp3Bytes);
         const chunkRtf = calculateRealtimeFactor(generationMs, durationSec);
 
         set((s) => ({
@@ -612,6 +623,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     workspaceMode: 'reader',
     chapterSidebarOpen: true,
     notice: null,
+    readyDownload: null,
 
     selectedVoiceId: DEFAULT_VOICE_ID,
     synthesisSpeed: 1.0,
@@ -653,6 +665,23 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
 
     bootstrap: async () => {
       installGlobalAudioUnlockListeners();
+      registerMediaSessionHandlers({
+        onPlay: () => {
+          if (get().playerStatus !== 'playing') {
+            void get().togglePlayPause();
+          }
+        },
+        onPause: () => {
+          if (get().playerStatus === 'playing' || get().playerStatus === 'buffering') {
+            void get().togglePlayPause();
+          }
+        },
+        onStop: () => get().stopPlayback(),
+        onSeekBackward: () => get().skipSeconds(-10),
+        onSeekForward: () => get().skipSeconds(10),
+        onPreviousTrack: () => void get().skipParagraph(-1),
+        onNextTrack: () => void get().skipParagraph(1),
+      });
       const savedSettings = await loadSettingsFromDb();
       const mergedSettings: ReaderSettings = {
         ...DEFAULT_READER_SETTINGS,
@@ -691,20 +720,23 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         stage = 'error';
       }
 
-      // Upgrade any saved documents that still have tiny legacy chunks
+      // Upgrade any saved documents that still have tiny legacy chunks or raw Markdown syntax
       const optimizedDocs = docs.map((d) => {
         const hasLegacyTinyChunks =
           d.rawText.length > 900 &&
           d.chunks.length > 3 &&
           d.chunks.every((c) => c.normalizedText.length <= 500);
-        if (!hasLegacyTinyChunks) return d;
+        const hasUnparsedMarkdown =
+          d.paragraphs.some((p) => /(?:^|\s)#{1,6}\s|\*\*[^*]+\*\*/.test(p.text)) ||
+          d.sentences.some((s) => /(?:^|\s)#{1,6}\s|\*\*[^*]+\*\*/.test(s.normalizedText));
+        if (!hasLegacyTinyChunks && !hasUnparsedMarkdown) return d;
         const rebuilt = buildDocumentStructure({
           id: d.id,
           title: d.title,
           rawText: d.rawText,
           sourceType: d.sourceType,
           fileName: d.fileName,
-          existingChunks: d.chunks,
+          existingChunks: hasUnparsedMarkdown ? undefined : d.chunks,
           createdAt: d.createdAt,
           bookmarks: d.bookmarks,
           config: getSegmentationConfig(mergedSettings),
@@ -804,6 +836,23 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
     toggleChapterSidebar: () => set((s) => ({ chapterSidebarOpen: !s.chapterSidebarOpen })),
     setNotice: (notice) => set({ notice }),
     clearNotice: () => set({ notice: null }),
+    presentDownload: (bytesOrBlob, mime, filename) => {
+      const prev = get().readyDownload;
+      if (prev) {
+        URL.revokeObjectURL(prev.url);
+      }
+      const next = createDownloadableFile(bytesOrBlob, mime, filename);
+      triggerAnchorDownload(next);
+      set({ readyDownload: next });
+      return next;
+    },
+    clearReadyDownload: () => {
+      const prev = get().readyDownload;
+      if (prev) {
+        URL.revokeObjectURL(prev.url);
+      }
+      set({ readyDownload: null });
+    },
 
     updateSettings: (partial) => {
       set((s) => {
@@ -1251,6 +1300,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         clipPlayer.play(audio.pcm, audio.sampleRate, {
           volume: state.volume,
           rate: state.playbackRate,
+          mp3Bytes: 'mp3Bytes' in audio ? audio.mp3Bytes : undefined,
           onProgress: (_elapsed, _dur, playing) => {
             if (!playing) {
               set({ selectionClipPlaying: false });
@@ -1464,6 +1514,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
 
         clipPlayer.play(audio.pcm, audio.sampleRate, {
           volume: get().volume,
+          mp3Bytes: 'mp3Bytes' in audio ? audio.mp3Bytes : undefined,
           onProgress: (_e, _d, playing) => {
             if (!playing && get().previewingVoiceId === voiceId) {
               set({ previewingVoiceId: null });

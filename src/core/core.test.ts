@@ -288,10 +288,10 @@ test('voiceRegistry exposes 16 curated Microsoft Edge Read Aloud neural voices w
     },
   });
   assert.equal(edgeSeg.initialChunkMaxChars, 550);
-  assert.equal(edgeSeg.steadyChunkMaxChars, 2200);
+  assert.equal(edgeSeg.steadyChunkMaxChars, 1200);
 });
 
-test('Edge Read Aloud chunking packs a 3,000-character document into 2-3 efficient requests', () => {
+test('Edge Read Aloud chunking packs a 3,000-character document into 3-4 efficient timeout-safe requests', () => {
   const para =
     'Artificial intelligence speech synthesis transforms long technical articles, essays, and ebooks into natural spoken narration while preserving cadence, emphasis, and readability across every paragraph. ';
   // 15 paragraphs (~2,925 chars total)
@@ -314,8 +314,8 @@ test('Edge Read Aloud chunking packs a 3,000-character document into 2-3 efficie
     }),
   });
 
-  // First chunk <= 550 chars for fast start, remaining packed into ~2,200 char steady chunks
-  assert.ok(doc.chunks.length <= 3, `Expected <=3 Edge chunks, got ${doc.chunks.length}`);
+  // First chunk <= 550 chars for fast start, remaining packed into ~1,200 char steady chunks
+  assert.ok(doc.chunks.length <= 4, `Expected <=4 Edge chunks, got ${doc.chunks.length}`);
   assert.ok(doc.chunks[0].normalizedText.length <= 600);
 });
 
@@ -554,3 +554,94 @@ test('iOS audio session helpers detect Apple touch devices, interrupted states, 
   assert.equal(maxAbs, 0);
 });
 
+test('Markdown headings (#, ##) create clean chapters and **bold** / *italic* / code never leak into speech', async () => {
+  const { stripMarkdownFormatting } = await import('./textNormalizer');
+
+  // Verify inline stripping preserves snake_case and arithmetic while stripping Markdown syntax
+  assert.equal(
+    stripMarkdownFormatting('Use `vehicle_ecu_ctrl` with **POSIX** and *real-time* math 2 * 3 = 6.'),
+    'Use vehicle_ecu_ctrl with POSIX and real-time math 2 * 3 = 6.'
+  );
+  assert.equal(
+    stripMarkdownFormatting('See [PACCAR Careers](https://paccar.com/jobs) for details.'),
+    'See PACCAR Careers for details.'
+  );
+
+  const paccarDoc = `# PACCAR — VEHICLE SOFTWARE INTEGRATION ENGINEER
+# COMPLETE AUDIOBOOK INTERVIEW MASTERCLASS
+
+## 1. ABOUT ME — TELL ME ABOUT YOURSELF
+
+**Question: Tell me about yourself.**
+
+My name is Thiago, I'm 27, and I moved to Santa Cruz about three months ago.
+
+---
+
+## 2. WHY PACCAR AND WHY THIS POSITION?
+
+**Question: Why do you want to work at PACCAR?**
+
+I like that it's a hands-on position where I can work with actual vehicle systems.`;
+
+  const doc = buildDocumentStructure({
+    id: 'doc_paccar',
+    title: 'Untitled Document',
+    rawText: paccarDoc,
+    sourceType: 'text',
+  });
+
+  // 3 clean navigable chapters (two consecutive H1 cover lines stay grouped in ch_0)
+  assert.equal(doc.chapters.length, 3);
+  assert.equal(doc.chapters[0].title, 'PACCAR — VEHICLE SOFTWARE INTEGRATION ENGINEER');
+  assert.equal(doc.chapters[1].title, '1. ABOUT ME — TELL ME ABOUT YOURSELF');
+  assert.equal(doc.chapters[2].title, '2. WHY PACCAR AND WHY THIS POSITION?');
+
+  // No #, ##, **, or --- anywhere in paragraphs, sentences, or speech chunks
+  for (const p of doc.paragraphs) {
+    assert.equal(p.text.includes('#'), false, `Unexpected # in paragraph: ${p.text}`);
+    assert.equal(p.text.includes('**'), false, `Unexpected ** in paragraph: ${p.text}`);
+    assert.equal(p.text.includes('---'), false, `Unexpected --- in paragraph: ${p.text}`);
+  }
+  for (const c of doc.chunks) {
+    assert.equal(c.normalizedText.includes('#'), false, `Unexpected # in chunk: ${c.normalizedText}`);
+    assert.equal(c.normalizedText.includes('**'), false, `Unexpected ** in chunk: ${c.normalizedText}`);
+  }
+
+  assert.ok(doc.paragraphs.some((p) => p.text === 'Question: Tell me about yourself.'));
+  assert.ok(doc.paragraphs.some((p) => p.text === 'Question: Why do you want to work at PACCAR?'));
+});
+
+test('Edge TTS server helpers sanitize invisible/surrogate characters, split long turns cleanly, and classify timeouts', async () => {
+  const {
+    EDGE_MAX_TURN_CHARS,
+    isAbortError,
+    isTimeoutErrorMessage,
+    sanitizeEdgeText,
+    splitTextForEdgeTurn,
+  } = await import('../../api/tts/edge');
+
+  // Invisible zero-width characters, BOM, and unpaired surrogates are stripped while preserving emoji pairs
+  assert.equal(sanitizeEdgeText('\uFEFFHello\u200B \uD800world\u200D 🚀'), 'Hello world 🚀');
+  assert.equal(sanitizeEdgeText('\u200B\u200C\u200D'), '');
+
+  // Long multi-sentence text splits cleanly into compact turns <= EDGE_MAX_TURN_CHARS
+  const longPassage = Array.from(
+    { length: 24 },
+    (_, i) => `Sentence ${i + 1} explains how vehicle ECUs communicate reliably over CAN bus networks.`
+  ).join(' ');
+  const turns = splitTextForEdgeTurn(longPassage, EDGE_MAX_TURN_CHARS);
+  assert.ok(turns.length >= 2);
+  for (const turn of turns) {
+    assert.ok(turn.length <= EDGE_MAX_TURN_CHARS, `Turn exceeded max: ${turn.length}`);
+    assert.ok(turn.endsWith('.'), `Expected sentence boundary split, got: ${turn.slice(-20)}`);
+  }
+  assert.equal(turns.join(' '), longPassage);
+
+  // Timeout & abort classifiers
+  assert.equal(isTimeoutErrorMessage('Timed out waiting for Edge TTS'), true);
+  assert.equal(isTimeoutErrorMessage('Timed out while connecting to Edge TTS'), true);
+  assert.equal(isTimeoutErrorMessage('WebSocket closed before turn.end'), false);
+  assert.equal(isAbortError(new DOMException('cancelled', 'AbortError')), true);
+  assert.equal(isAbortError(new Error('other')), false);
+});

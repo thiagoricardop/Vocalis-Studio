@@ -12,6 +12,7 @@ import {
   estimateSpeechDurationSec,
   hashString,
   normalizeTextForSpeech,
+  stripMarkdownFormatting,
 } from './textNormalizer';
 
 export interface SegmentationConfig {
@@ -30,8 +31,8 @@ export interface SegmentationConfig {
 
 export const DEFAULT_SEGMENTATION_CONFIG: SegmentationConfig = {
   initialChunkMaxChars: 550,
-  steadyChunkMaxChars: 2200,
-  hardMaxChars: 3200,
+  steadyChunkMaxChars: 1200,
+  hardMaxChars: 1800,
   flushOnHeadings: false,
   earlyFirstChunkCapSentences: null,
   academicOptions: DEFAULT_ACADEMIC_OPTIONS,
@@ -40,15 +41,16 @@ export const DEFAULT_SEGMENTATION_CONFIG: SegmentationConfig = {
 /**
  * Returns optimal progressive segmentation limits for Microsoft Edge Read Aloud.
  * Keeps the opening segment compact (~550 chars) for sub-second first audio while packing
- * subsequent segments (~2,200 chars) for natural phrasing and minimal network requests.
+ * subsequent segments (~1,200 chars / ~1 minute of speech) for natural phrasing and fast,
+ * timeout-free synthesis even under variable upstream latency.
  */
 export function getSegmentationConfig(
   settings: Pick<ReaderSettings, 'academicOptions'>
 ): SegmentationConfig {
   return {
     initialChunkMaxChars: 550,
-    steadyChunkMaxChars: 2200,
-    hardMaxChars: 3200,
+    steadyChunkMaxChars: 1200,
+    hardMaxChars: 1800,
     flushOnHeadings: false,
     earlyFirstChunkCapSentences: null,
     academicOptions: settings.academicOptions,
@@ -167,74 +169,146 @@ export function splitOversizedSentence(sentence: string, hardMaxChars: number): 
   return parts;
 }
 
+const MD_HEADING_RE = /^(#{1,6})(?:\s+|(?=[A-Za-z\u00C0-\u024F]))(.+?)\s*#*\s*$/;
+const HR_LINE_RE = /^(?:[-*_]\s*){3,}$/;
+const FENCE_LINE_RE = /^(?:```+|~~~+)/;
+const CHAPTER_LINE_RE = /^(Chapter\s+\d+|Part\s+[IVX\d]+|Section\s+\d+(?:\.\d+)?)\b[:.\-\s]*(.*)$/i;
+const QUOTE_LINE_RE = /^>\s?(.*)$/;
+const LIST_LINE_RE = /^[-*+•]\s+(.+)$/;
+
 /**
- * Parses raw text (with optional markdown headings / chapter headers) into structured blocks.
+ * Parses raw text (Markdown or plain prose) line-by-line into structured blocks.
+ * Handles consecutive Markdown headings (#, ##, ###), horizontal rules, bold/italic
+ * inline markers (**text**, *text*), quotes, and list items without leaking raw
+ * Markdown symbols into reader display or speech synthesis.
  */
 function parseRawBlocks(rawText: string): RawBlock[] {
   const normalized = rawText.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
   const blocks: RawBlock[] = [];
-  const regex = /[^\n]+(?:\n(?!\s*\n)[^\n]+)*/g;
-  let match: RegExpExecArray | null;
 
-  while ((match = regex.exec(normalized)) !== null) {
-    const rawBlock = match[0];
-    const trimmed = rawBlock.trim();
-    if (!trimmed) continue;
+  let paraLines: string[] = [];
+  let paraStart = 0;
+  let paraEnd = 0;
+  let quoteLines: string[] = [];
+  let quoteStart = 0;
+  let quoteEnd = 0;
 
-    const startOffset = match.index + (rawBlock.length - rawBlock.trimStart().length);
-    const endOffset = startOffset + trimmed.length;
-
-    const mdHeading = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (mdHeading) {
+  const flushParagraph = () => {
+    if (paraLines.length === 0) return;
+    const cleaned = stripMarkdownFormatting(paraLines.join(' ')).replace(/\s+/g, ' ').trim();
+    if (cleaned) {
       blocks.push({
-        type: 'heading',
-        headingLevel: mdHeading[1].length,
-        text: mdHeading[2].trim(),
-        startOffset,
-        endOffset,
+        type: 'paragraph',
+        text: cleaned,
+        startOffset: paraStart,
+        endOffset: paraEnd,
       });
+    }
+    paraLines = [];
+  };
+
+  const flushQuote = () => {
+    if (quoteLines.length === 0) return;
+    const cleaned = stripMarkdownFormatting(quoteLines.join(' ')).replace(/\s+/g, ' ').trim();
+    if (cleaned) {
+      blocks.push({
+        type: 'quote',
+        text: cleaned,
+        startOffset: quoteStart,
+        endOffset: quoteEnd,
+      });
+    }
+    quoteLines = [];
+  };
+
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const leadSpaces = line.length - line.trimStart().length;
+    const lineStart = offset + leadSpaces;
+    const lineEnd = lineStart + trimmed.length;
+    offset += line.length + 1; // +1 for '\n'
+
+    // Blank line or horizontal rule or code fence delimiter flushes open blocks
+    if (!trimmed || HR_LINE_RE.test(trimmed) || FENCE_LINE_RE.test(trimmed)) {
+      flushParagraph();
+      flushQuote();
       continue;
     }
 
-    const chapterMatch = trimmed.match(/^(Chapter\s+\d+|Part\s+[IVX\d]+|Section\s+\d+(?:\.\d+)?)\b[:.\-\s]*(.*)$/i);
-    if (chapterMatch && trimmed.length < 110 && !trimmed.includes('\n')) {
+    // Markdown heading (# through ######), even when consecutive without blank lines
+    const mdHeading = trimmed.match(MD_HEADING_RE);
+    if (mdHeading) {
+      flushParagraph();
+      flushQuote();
+      const cleanedHeading = stripMarkdownFormatting(mdHeading[2]).replace(/\s+/g, ' ').trim();
+      if (cleanedHeading) {
+        blocks.push({
+          type: 'heading',
+          headingLevel: Math.min(4, mdHeading[1].length),
+          text: cleanedHeading,
+          startOffset: lineStart,
+          endOffset: lineEnd,
+        });
+      }
+      continue;
+    }
+
+    // Standalone Chapter / Part / Section heading
+    const cleanedCandidate = stripMarkdownFormatting(trimmed).replace(/\s+/g, ' ').trim();
+    if (CHAPTER_LINE_RE.test(cleanedCandidate) && cleanedCandidate.length < 110 && paraLines.length === 0) {
+      flushParagraph();
+      flushQuote();
       blocks.push({
         type: 'heading',
         headingLevel: 2,
-        text: trimmed,
-        startOffset,
-        endOffset,
+        text: cleanedCandidate,
+        startOffset: lineStart,
+        endOffset: lineEnd,
       });
       continue;
     }
 
-    if (trimmed.startsWith('> ')) {
-      blocks.push({
-        type: 'quote',
-        text: trimmed.replace(/^>\s?/gm, '').trim(),
-        startOffset,
-        endOffset,
-      });
+    // Blockquote line
+    const quoteMatch = trimmed.match(QUOTE_LINE_RE);
+    if (quoteMatch) {
+      flushParagraph();
+      if (quoteLines.length === 0) quoteStart = lineStart;
+      quoteEnd = lineEnd;
+      if (quoteMatch[1].trim()) {
+        quoteLines.push(quoteMatch[1].trim());
+      }
       continue;
     }
 
-    if (/^[-*•]\s+/.test(trimmed)) {
-      blocks.push({
-        type: 'list-item',
-        text: trimmed.replace(/^[-*•]\s+/gm, '').trim(),
-        startOffset,
-        endOffset,
-      });
+    // Unordered list item (-, *, +, •) — avoid treating **bold** line as a bullet!
+    const listMatch = !trimmed.startsWith('**') ? trimmed.match(LIST_LINE_RE) : null;
+    if (listMatch) {
+      flushParagraph();
+      flushQuote();
+      const cleanedItem = stripMarkdownFormatting(listMatch[1]).replace(/\s+/g, ' ').trim();
+      if (cleanedItem) {
+        blocks.push({
+          type: 'list-item',
+          text: cleanedItem,
+          startOffset: lineStart,
+          endOffset: lineEnd,
+        });
+      }
       continue;
     }
 
-    blocks.push({
-      type: 'paragraph',
-      text: trimmed.replace(/\n+/g, ' '),
-      startOffset,
-      endOffset,
-    });
+    // Regular paragraph line
+    flushQuote();
+    if (paraLines.length === 0) paraStart = lineStart;
+    paraEnd = lineEnd;
+    paraLines.push(trimmed);
   }
+
+  flushParagraph();
+  flushQuote();
 
   return blocks;
 }
@@ -279,6 +353,7 @@ export function buildDocumentStructure(params: {
   chapters.push(currentChapter);
 
   let skipRemainingAsReferences = false;
+  let currentChapterHasBody = false;
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const block = blocks[bIdx];
@@ -293,10 +368,12 @@ export function buildDocumentStructure(params: {
     }
     if (skipRemainingAsReferences) continue;
 
-    if (block.type === 'heading' && (block.headingLevel ?? 2) <= 2) {
+    if (block.type === 'heading' && (block.headingLevel ?? 2) <= 3) {
       if (currentChapter.paragraphIds.length === 0 && chapters.length === 1) {
         currentChapter.title = block.text;
         currentChapter.startOffset = block.startOffset;
+      } else if (!currentChapterHasBody && chapters.length === 1 && (block.headingLevel ?? 2) === 1) {
+        // Keep consecutive top-level title/subtitle H1 headings grouped in the opening chapter
       } else {
         currentChapter.endOffset = block.startOffset;
         currentChapter = {
@@ -308,6 +385,7 @@ export function buildDocumentStructure(params: {
           endOffset: params.rawText.length,
         };
         chapters.push(currentChapter);
+        currentChapterHasBody = false;
       }
     }
 
@@ -335,6 +413,10 @@ export function buildDocumentStructure(params: {
     }
 
     if (pSentenceIds.length === 0) continue;
+
+    if (block.type !== 'heading') {
+      currentChapterHasBody = true;
+    }
 
     paragraphs.push({
       id: pId,

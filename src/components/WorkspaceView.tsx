@@ -270,17 +270,12 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
       }
 
       const filename = `${sanitizeFilename(targetDoc.title)}.${exportFormat}`;
-      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      useVocalisStore.getState().presentDownload(bytes, mime, filename);
+      setRightPanelMobileOpen(false);
 
       setNotice({
         type: 'success',
-        message: `Downloaded ${filename} (${formatBytes(bytes.byteLength)}).`,
+        message: `${filename} (${formatBytes(bytes.byteLength)}) is ready — tap Save File if download didn't start automatically.`,
       });
     } catch (err) {
       setNotice({

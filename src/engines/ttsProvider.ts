@@ -111,16 +111,47 @@ export class EdgeReadAloudProvider {
             throw new DOMException('Synthesis cancelled', 'AbortError');
           }
 
-          const res = await fetch('/api/tts/edge', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: params.signal,
-            body: JSON.stringify({
-              text: params.text,
-              voice,
-              speed,
-            }),
-          });
+          const attemptCtrl = new AbortController();
+          let timedOutLocally = false;
+          const onOuterAbort = () => attemptCtrl.abort();
+          params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+          const attemptTimer = setTimeout(() => {
+            timedOutLocally = true;
+            attemptCtrl.abort();
+          }, 35000);
+
+          let res: Response;
+          try {
+            res = await fetch('/api/tts/edge', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: attemptCtrl.signal,
+              body: JSON.stringify({
+                text: params.text,
+                voice,
+                speed,
+              }),
+            });
+          } catch (fetchErr) {
+            clearTimeout(attemptTimer);
+            params.signal?.removeEventListener('abort', onOuterAbort);
+            if (params.signal?.aborted) {
+              throw new DOMException('Synthesis cancelled', 'AbortError');
+            }
+            if (attempt < maxAttempts) {
+              const waitMs = retryDelaysMs[attempt - 1] ?? 1800;
+              await abortableWait(waitMs, params.signal);
+              continue;
+            }
+            throw timedOutLocally
+              ? new Error('Speech synthesis timed out. Please try again.')
+              : fetchErr instanceof Error
+                ? fetchErr
+                : new Error('Unable to reach the speech service.');
+          } finally {
+            clearTimeout(attemptTimer);
+            params.signal?.removeEventListener('abort', onOuterAbort);
+          }
 
           if (res.ok) {
             arrayBuffer = await res.arrayBuffer();
@@ -188,6 +219,7 @@ export class EdgeReadAloudProvider {
         durationSec: validation.durationSec,
         generationMs,
         cacheKey,
+        mp3Bytes: new Uint8Array(arrayBuffer.slice(0)),
       };
     });
 

@@ -139,6 +139,7 @@ export interface SynthesizedAudio {
   durationSec: number;
   generationMs: number;
   cacheKey: string;
+  mp3Bytes?: Uint8Array;
 }
 
 export interface ComparisonSlot {
