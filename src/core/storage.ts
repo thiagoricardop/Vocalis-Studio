@@ -1,13 +1,14 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { ComparisonSlot, ReaderSettings, StudioDocument } from '../types';
 
-interface StoredAudioEntry {
+export interface StoredAudioEntry {
   cacheKey: string;
   pcm: Float32Array;
   sampleRate: number;
   durationSec: number;
   generationMs: number;
   createdAt: number;
+  mp3Bytes?: Uint8Array;
 }
 
 export interface StoredComparisonSession {

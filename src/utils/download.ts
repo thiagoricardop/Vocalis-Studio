@@ -99,3 +99,17 @@ export async function shareDownloadFile(file: ReadyDownloadFile): Promise<boolea
 export function shouldHighlightManualSaveBar(): boolean {
   return isAppleTouchDevice();
 }
+
+/**
+ * Desktop browsers and Android Chrome handle programmatic anchor downloads cleanly.
+ * On iPhone/iPad Safari, programmatic `a.click()` on an audio blob after async
+ * synthesis is either blocked or hijacks the tab into QuickTime; presenting the
+ * fresh-gesture "Save to Files / Share" & "Download" bar gives a reliable 1-tap save.
+ */
+export function shouldAutoTriggerAnchorDownload(
+  userAgent?: string,
+  platform?: string,
+  maxTouchPoints?: number
+): boolean {
+  return !isAppleTouchDevice(userAgent, platform, maxTouchPoints);
+}

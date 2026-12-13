@@ -218,6 +218,15 @@ export class ProgressiveAudioPlayer {
     return entry ? { pcm: entry.pcm, sampleRate: entry.sampleRate } : undefined;
   }
 
+  getChunkAudio(
+    chunkIndex: number
+  ): { pcm: Float32Array; sampleRate: number; mp3Bytes?: Uint8Array } | undefined {
+    const entry = this.chunkAudioMap.get(chunkIndex);
+    return entry
+      ? { pcm: entry.pcm, sampleRate: entry.sampleRate, mp3Bytes: entry.mp3Bytes }
+      : undefined;
+  }
+
   getAllReadyPcmInOrder(): Array<{ chunkIndex: number; pcm: Float32Array; sampleRate: number }> {
     return Array.from(this.chunkAudioMap.entries())
       .sort((a, b) => a[0] - b[0])
@@ -327,7 +336,6 @@ export class ProgressiveAudioPlayer {
       const isSameSrc = audio.src === chunkUrl;
       if (!isSameSrc) {
         audio.src = chunkUrl;
-        audio.load();
       }
 
       if (audio.readyState >= 1) {
@@ -340,27 +348,42 @@ export class ProgressiveAudioPlayer {
         audio.addEventListener('loadedmetadata', onMeta);
       }
 
-      audio.playbackRate = this.playbackRate;
-      const playPromise = audio.play();
-      if (playPromise && typeof playPromise.then === 'function') {
-        playPromise
-          .then(() => {
-            if (token !== this.playbackToken) return;
-            audio.playbackRate = this.playbackRate;
-            updateMediaSessionPosition({
-              duration: this.getChunkDuration(chunkIndex),
-              position: this.getCurrentChunkElapsed(),
-              playbackRate: this.playbackRate,
+      const startPlayWithRetry = (allowCanPlayRetry: boolean) => {
+        if (token !== this.playbackToken) return;
+        audio.playbackRate = this.playbackRate;
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise
+            .then(() => {
+              if (token !== this.playbackToken) return;
+              audio.playbackRate = this.playbackRate;
+              updateMediaSessionPosition({
+                duration: this.getChunkDuration(chunkIndex),
+                position: this.getCurrentChunkElapsed(),
+                playbackRate: this.playbackRate,
+              });
+            })
+            .catch(() => {
+              if (token !== this.playbackToken) return;
+              // On iOS Safari during background chunk handoff, swapping src + immediate play()
+              // can reject once before the new blob metadata is buffered — retry once on canplay.
+              if (allowCanPlayRetry && audio.readyState < 2) {
+                const onCanPlay = () => {
+                  audio.removeEventListener('canplay', onCanPlay);
+                  startPlayWithRetry(false);
+                };
+                audio.addEventListener('canplay', onCanPlay, { once: true });
+                return;
+              }
+              if (this.status === 'playing') {
+                audio.dataset.vocalisState = 'idle';
+                this.setStatus('paused');
+              }
             });
-          })
-          .catch(() => {
-            // If browser blocked autoplay without gesture, revert cleanly to paused
-            if (token === this.playbackToken && this.status === 'playing') {
-              audio.dataset.vocalisState = 'idle';
-              this.setStatus('paused');
-            }
-          });
-      }
+        }
+      };
+
+      startPlayWithRetry(true);
     } finally {
       this.isInternalTransition = false;
     }

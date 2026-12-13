@@ -15,18 +15,34 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function parseCliPort(): number | null {
-  const idx = process.argv.indexOf('--port');
-  if (idx >= 0 && process.argv[idx + 1]) {
-    const parsed = Number.parseInt(process.argv[idx + 1], 10);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+function parseCliArg(flag: string): string | null {
+  for (let i = 0; i < process.argv.length; i++) {
+    const arg = process.argv[i];
+    if (arg === flag && process.argv[i + 1]) {
+      return process.argv[i + 1];
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      const value = arg.slice(flag.length + 1);
+      if (value) return value;
+    }
   }
   return null;
+}
+
+function parseCliPort(): number | null {
+  const raw = parseCliArg('--port');
+  if (!raw) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
 
   app.get('/api/tts/edge/status', (_req, res) => {
     res.setHeader('Cache-Control', 'public, max-age=300');
@@ -96,15 +112,32 @@ async function startServer() {
   });
 
   const isProduction = process.env.NODE_ENV === 'production';
+  let viteServer: import('vite').ViteDevServer | null = null;
 
   if (!isProduction) {
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     // Bind port immediately while Vite finishes async initialization
-    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
-      createViteServer({
-        server: { middlewareMode: true, allowedHosts: true },
-        appType: 'spa',
-      })
-    );
+    const vitePromise = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: {
+            middlewareMode: true,
+            allowedHosts: true,
+            hmr: !disableHmr,
+            watch: disableHmr ? null : undefined,
+          },
+          appType: 'spa',
+        })
+      )
+      .then((server) => {
+        viteServer = server;
+        return server;
+      });
+
+    // Prevent unhandled rejection if Vite fails during background init
+    vitePromise.catch((err) => {
+      console.error('[server] Vite middleware initialization error:', err);
+    });
 
     app.use((req, res, next) => {
       vitePromise
@@ -131,9 +164,29 @@ async function startServer() {
   }
 
   const port = parseCliPort() || Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Vocalis Studio server running on http://0.0.0.0:${port}`);
+  const host = parseCliArg('--host') || '0.0.0.0';
+
+  const httpServer = app.listen(port, host, () => {
+    console.log(`Vocalis Studio server running on http://${host}:${port}`);
   });
+
+  httpServer.on('error', (err) => {
+    console.error('[server] HTTP listen error:', err);
+    process.exit(1);
+  });
+
+  const shutdown = () => {
+    httpServer.close(() => {
+      void Promise.resolve(viteServer?.close()).finally(() => {
+        process.exit(0);
+      });
+    });
+    // Force exit if keep-alive connections linger during restart
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 void startServer();

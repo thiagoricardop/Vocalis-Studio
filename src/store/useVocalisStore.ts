@@ -37,6 +37,7 @@ import { edgeProvider, RateLimitError } from '../engines/ttsProvider';
 import {
   createDownloadableFile,
   type ReadyDownloadFile,
+  shouldAutoTriggerAnchorDownload,
   triggerAnchorDownload,
 } from '../utils/download';
 import type {
@@ -258,8 +259,9 @@ export interface VocalisState {
   // Audio Export Helper
   getDocumentReadyPcmMap: () => Map<number, { pcm: Float32Array; sampleRate: number }>;
   synthesizeMissingChunksForExport: (
-    chunkIndices: number[]
-  ) => Promise<Map<number, { pcm: Float32Array; sampleRate: number }>>;
+    chunkIndices: number[],
+    onProgress?: (completed: number, total: number) => void
+  ) => Promise<Map<number, { pcm: Float32Array; sampleRate: number; mp3Bytes?: Uint8Array }>>;
 }
 
 function getActiveDoc(state: VocalisState): StudioDocument | undefined {
@@ -501,8 +503,10 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         let mp3Bytes: Uint8Array | undefined;
 
         if (existingRam) {
+          const ramEntry = player.getChunkAudio(nextIdx);
           pcm = existingRam.pcm;
           sampleRate = existingRam.sampleRate;
+          mp3Bytes = ramEntry?.mp3Bytes;
           durationSec = chunk.actualDurationSec ?? pcm.length / sampleRate;
           generationMs = chunk.generationMs ?? 0;
         } else if (cached) {
@@ -510,6 +514,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
           sampleRate = cached.sampleRate;
           durationSec = cached.durationSec;
           generationMs = cached.generationMs;
+          mp3Bytes = cached.mp3Bytes;
         } else {
           const result = await edgeProvider.generate({
             text: chunk.normalizedText,
@@ -529,6 +534,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
             sampleRate,
             durationSec,
             generationMs,
+            mp3Bytes,
             createdAt: Date.now(),
           });
         }
@@ -720,16 +726,28 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         stage = 'error';
       }
 
-      // Upgrade any saved documents that still have tiny legacy chunks or raw Markdown syntax
+      // Upgrade any saved documents that still have tiny/oversized legacy chunks, raw Markdown syntax,
+      // or missing automatic bookmarks from Markdown symbols (#, ##, **).
       const optimizedDocs = docs.map((d) => {
         const hasLegacyTinyChunks =
           d.rawText.length > 900 &&
           d.chunks.length > 3 &&
           d.chunks.every((c) => c.normalizedText.length <= 500);
+        const hasOversizedChunks = d.chunks.some((c) => c.normalizedText.length > 1850);
         const hasUnparsedMarkdown =
           d.paragraphs.some((p) => /(?:^|\s)#{1,6}\s|\*\*[^*]+\*\*/.test(p.text)) ||
           d.sentences.some((s) => /(?:^|\s)#{1,6}\s|\*\*[^*]+\*\*/.test(s.normalizedText));
-        if (!hasLegacyTinyChunks && !hasUnparsedMarkdown) return d;
+        const hasMissingAutoBookmarks =
+          /(?:^|\n)[ \t\u00A0\u200B]*(?:#{1,6}|＃{1,6}|\*\*[^*\n]{2,120}\*\*)/m.test(d.rawText) &&
+          !d.bookmarks.some((bm) => bm.auto);
+        if (
+          !hasLegacyTinyChunks &&
+          !hasOversizedChunks &&
+          !hasUnparsedMarkdown &&
+          !hasMissingAutoBookmarks
+        ) {
+          return d;
+        }
         const rebuilt = buildDocumentStructure({
           id: d.id,
           title: d.title,
@@ -842,7 +860,9 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         URL.revokeObjectURL(prev.url);
       }
       const next = createDownloadableFile(bytesOrBlob, mime, filename);
-      triggerAnchorDownload(next);
+      if (shouldAutoTriggerAnchorDownload()) {
+        triggerAnchorDownload(next);
+      }
       set({ readyDownload: next });
       return next;
     },
@@ -1133,7 +1153,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
             });
             const cached = await loadAudioChunkFromDb(cacheKey);
             if (cached) {
-              player.registerChunkAudio(startChunkIndex, cached.pcm, cached.sampleRate);
+              player.registerChunkAudio(startChunkIndex, cached.pcm, cached.sampleRate, cached.mp3Bytes);
               hasAudio = true;
               chunkDur = cached.durationSec;
               const docId = doc.id;
@@ -1807,25 +1827,36 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
       return map;
     },
 
-    synthesizeMissingChunksForExport: async (chunkIndices) => {
+    synthesizeMissingChunksForExport: async (chunkIndices, onProgress) => {
       const state = get();
       const doc = getActiveDoc(state);
-      const map = new Map<number, { pcm: Float32Array; sampleRate: number }>();
+      const map = new Map<number, { pcm: Float32Array; sampleRate: number; mp3Bytes?: Uint8Array }>();
       if (!doc) return map;
 
+      // Cancel competing background playback generation so export synthesis is never stalled behind it
+      get().cancelGenerationQueue();
       await ensureServiceReady();
 
       const player = ensurePlayer();
       const modelVersion = edgeProvider.getModelVersion();
+      const total = chunkIndices.length;
+      let completed = 0;
+      onProgress?.(0, total);
 
       for (const idx of chunkIndices) {
-        const existing = player.getChunkPcm(idx);
+        const existing = player.getChunkAudio(idx);
         if (existing) {
           map.set(idx, existing);
+          completed++;
+          onProgress?.(completed, total);
           continue;
         }
         const chunk = doc.chunks[idx];
-        if (!chunk) continue;
+        if (!chunk) {
+          completed++;
+          onProgress?.(completed, total);
+          continue;
+        }
 
         const cacheKey = buildAudioCacheKey({
           normalizedText: chunk.normalizedText,
@@ -1836,8 +1867,14 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         });
         const cached = await loadAudioChunkFromDb(cacheKey);
         if (cached) {
-          player.registerChunkAudio(idx, cached.pcm, cached.sampleRate);
-          map.set(idx, { pcm: cached.pcm, sampleRate: cached.sampleRate });
+          player.registerChunkAudio(idx, cached.pcm, cached.sampleRate, cached.mp3Bytes);
+          map.set(idx, {
+            pcm: cached.pcm,
+            sampleRate: cached.sampleRate,
+            mp3Bytes: cached.mp3Bytes,
+          });
+          completed++;
+          onProgress?.(completed, total);
           continue;
         }
 
@@ -1852,10 +1889,36 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
           sampleRate: out.sampleRate,
           durationSec: out.durationSec,
           generationMs: out.generationMs,
+          mp3Bytes: out.mp3Bytes,
           createdAt: Date.now(),
         });
-        player.registerChunkAudio(idx, out.pcm, out.sampleRate);
-        map.set(idx, { pcm: out.pcm, sampleRate: out.sampleRate });
+        player.registerChunkAudio(idx, out.pcm, out.sampleRate, out.mp3Bytes);
+        set((s) => ({
+          documents: s.documents.map((d) =>
+            d.id === doc.id
+              ? {
+                  ...d,
+                  chunks: d.chunks.map((c, ci) =>
+                    ci === idx
+                      ? {
+                          ...c,
+                          status: 'ready' as const,
+                          actualDurationSec: out.durationSec,
+                          generationMs: out.generationMs,
+                        }
+                      : c
+                  ),
+                }
+              : d
+          ),
+        }));
+        map.set(idx, {
+          pcm: out.pcm,
+          sampleRate: out.sampleRate,
+          mp3Bytes: out.mp3Bytes,
+        });
+        completed++;
+        onProgress?.(completed, total);
       }
 
       return map;

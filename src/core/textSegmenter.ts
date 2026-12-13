@@ -60,6 +60,8 @@ export function getSegmentationConfig(
 interface RawBlock {
   type: 'heading' | 'paragraph' | 'quote' | 'list-item';
   headingLevel?: number;
+  /** True when a standalone **bold** line marks a subsection/question bookmark. */
+  isBoldMarker?: boolean;
   text: string;
   startOffset: number;
   endOffset: number;
@@ -169,21 +171,26 @@ export function splitOversizedSentence(sentence: string, hardMaxChars: number): 
   return parts;
 }
 
-const MD_HEADING_RE = /^(#{1,6})(?:\s+|(?=[A-Za-z\u00C0-\u024F]))(.+?)\s*#*\s*$/;
+const MD_HEADING_RE = /^(#{1,6})(?:\s+|(?=[^#\s]))(.+?)\s*#*\s*$/;
+const STANDALONE_BOLD_RE = /^\*\*([^*\n]{2,120})\*\*[:.\-!?]?\s*$/;
 const HR_LINE_RE = /^(?:[-*_]\s*){3,}$/;
 const FENCE_LINE_RE = /^(?:```+|~~~+)/;
 const CHAPTER_LINE_RE = /^(Chapter\s+\d+|Part\s+[IVX\d]+|Section\s+\d+(?:\.\d+)?)\b[:.\-\s]*(.*)$/i;
 const QUOTE_LINE_RE = /^>\s?(.*)$/;
-const LIST_LINE_RE = /^[-*+•]\s+(.+)$/;
+const LIST_LINE_RE = /^(?:[-+•]|\*(?!\*))\s+(.+)$/;
 
 /**
  * Parses raw text (Markdown or plain prose) line-by-line into structured blocks.
- * Handles consecutive Markdown headings (#, ##, ###), horizontal rules, bold/italic
- * inline markers (**text**, *text*), quotes, and list items without leaking raw
- * Markdown symbols into reader display or speech synthesis.
+ * Handles consecutive Markdown headings (#, ##, ###), standalone **bold** callout lines,
+ * horizontal rules, inline markers, quotes, list items, and iOS clipboard artifacts
+ * (NBSP, zero-width spaces, fullwidth hashes) without leaking raw symbols into speech.
  */
 function parseRawBlocks(rawText: string): RawBlock[] {
-  const normalized = rawText.replace(/\r\n/g, '\n');
+  const normalized = rawText
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/＃/g, '#');
   const lines = normalized.split('\n');
   const blocks: RawBlock[] = [];
 
@@ -300,6 +307,24 @@ function parseRawBlocks(rawText: string): RawBlock[] {
       continue;
     }
 
+    // Standalone **bold** heading/question line (e.g. **Question: Tell me about yourself.**)
+    const boldLineMatch = paraLines.length === 0 ? trimmed.match(STANDALONE_BOLD_RE) : null;
+    if (boldLineMatch) {
+      flushParagraph();
+      flushQuote();
+      const cleanedBold = stripMarkdownFormatting(trimmed).replace(/\s+/g, ' ').trim();
+      if (cleanedBold) {
+        blocks.push({
+          type: 'paragraph',
+          isBoldMarker: true,
+          text: cleanedBold,
+          startOffset: lineStart,
+          endOffset: lineEnd,
+        });
+      }
+      continue;
+    }
+
     // Regular paragraph line
     flushQuote();
     if (paraLines.length === 0) paraStart = lineStart;
@@ -354,6 +379,12 @@ export function buildDocumentStructure(params: {
 
   let skipRemainingAsReferences = false;
   let currentChapterHasBody = false;
+  const autoBookmarkDrafts: Array<{
+    label: string;
+    paragraphId: string;
+    sentenceId: string;
+    level: number;
+  }> = [];
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const block = blocks[bIdx];
@@ -430,6 +461,16 @@ export function buildDocumentStructure(params: {
       sentenceIds: pSentenceIds,
     });
     currentChapter.paragraphIds.push(pId);
+
+    // Automatically register Markdown symbol headings (#, ##, ###, ####) and standalone **bold** markers as navigable bookmarks
+    if (block.type === 'heading' || block.isBoldMarker) {
+      autoBookmarkDrafts.push({
+        label: block.text.slice(0, 72),
+        paragraphId: pId,
+        sentenceId: pSentenceIds[0],
+        level: block.type === 'heading' ? (block.headingLevel ?? 2) : 3,
+      });
+    }
   }
 
   // Build adaptive chunks:
@@ -560,6 +601,28 @@ export function buildDocumentStructure(params: {
   );
 
   const now = Date.now();
+
+  // Merge user-created manual bookmarks with auto-detected symbol bookmarks (#, ##, **)
+  const manualBookmarks = (params.bookmarks ?? []).filter((bm) => !bm.auto);
+  const manualParagraphIds = new Set(manualBookmarks.map((bm) => bm.paragraphId));
+  const autoBookmarks = autoBookmarkDrafts
+    .filter((draft) => !manualParagraphIds.has(draft.paragraphId))
+    .map((draft, idx) => {
+      const chunkIdx = chunks.findIndex(
+        (c) => c.sentenceIds.includes(draft.sentenceId) || c.paragraphIds.includes(draft.paragraphId)
+      );
+      return {
+        id: `bm_auto_${idx}_${hashString(draft.paragraphId)}`,
+        label: draft.label,
+        paragraphId: draft.paragraphId,
+        sentenceId: draft.sentenceId,
+        chunkIndex: chunkIdx >= 0 ? chunkIdx : 0,
+        createdAt: params.createdAt ?? now,
+        auto: true,
+        level: draft.level,
+      };
+    });
+
   return {
     id: params.id,
     title: params.title,
@@ -575,7 +638,7 @@ export function buildDocumentStructure(params: {
     estimatedDurationSec,
     createdAt: params.createdAt ?? now,
     updatedAt: now,
-    bookmarks: params.bookmarks ?? [],
+    bookmarks: [...manualBookmarks, ...autoBookmarks],
   };
 }
 

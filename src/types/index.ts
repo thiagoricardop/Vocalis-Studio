@@ -110,6 +110,10 @@ export interface DocumentBookmark {
   sentenceId: string;
   chunkIndex: number;
   createdAt: number;
+  /** True when automatically extracted from Markdown heading/section symbols (#, ##, **). */
+  auto?: boolean;
+  /** Heading depth (1-4) for visual hierarchy in the Bookmarks panel. */
+  level?: number;
 }
 
 export interface StudioDocument {

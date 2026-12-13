@@ -2,8 +2,9 @@ import JSZip from 'jszip';
 import { CheckCircle2, Download, FileAudio, Loader2, Menu, Package } from 'lucide-react';
 import { useState } from 'react';
 import {
+  concatMp3Bytes,
   concatenatePcmChunks,
-  encodeMp3Bytes,
+  encodeMp3BytesAsync,
   encodeWavBytes,
   verifyMp3Header,
   verifyWavHeader,
@@ -61,6 +62,7 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
     doc ? sanitizeFilename(doc.title) : 'vocalis-export'
   );
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgressLabel, setExportProgressLabel] = useState('');
   const [history, setHistory] = useState<ExportVerificationRecord[]>([]);
 
   if (!doc) {
@@ -117,14 +119,23 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
 
   const handleExport = async () => {
     setIsExporting(true);
+    setExportProgressLabel('Preparing audio…');
     try {
       const indices = resolveTargetChunkIndices();
       if (indices.length === 0) {
         throw new Error('No document segments selected for export.');
       }
 
-      // Reuse already-generated PCM chunks from player/IndexedDB, synthesizing only missing ones
-      const pcmMap = await synthesizeMissingChunksForExport(indices);
+      // Reuse already-generated PCM/MP3 chunks from player/IndexedDB, synthesizing only missing ones
+      const audioMap = await synthesizeMissingChunksForExport(indices, (completed, total) => {
+        if (total > 1) {
+          setExportProgressLabel(
+            completed < total ? `Preparing ${completed + 1}/${total}…` : 'Finalizing export…'
+          );
+        } else {
+          setExportProgressLabel('Preparing audio…');
+        }
+      });
 
       if (scope === 'batch-chapters') {
         const zip = new JSZip();
@@ -132,20 +143,31 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
         for (const ch of doc.chapters) {
           const chChunks = doc.chunks
             .filter((c) => c.chapterId === ch.id)
-            .map((c) => pcmMap.get(c.index))
-            .filter((x): x is { pcm: Float32Array; sampleRate: number } => Boolean(x));
+            .map((c) => audioMap.get(c.index))
+            .filter(
+              (x): x is { pcm: Float32Array; sampleRate: number; mp3Bytes?: Uint8Array } => Boolean(x)
+            );
           if (chChunks.length === 0) continue;
           const sr = chChunks[0].sampleRate;
-          const merged = concatenatePcmChunks(
-            chChunks.map((x) => x.pcm),
-            sr
-          );
-          totalDur += merged.length / sr;
-          const bytes =
-            format === 'mp3' ? encodeMp3Bytes(merged, sr, bitrate) : encodeWavBytes(merged, sr);
+          let bytes: Uint8Array;
+          if (format === 'mp3' && chChunks.every((x) => x.mp3Bytes && x.mp3Bytes.byteLength > 0)) {
+            bytes = concatMp3Bytes(chChunks.map((x) => x.mp3Bytes!));
+            totalDur += chChunks.reduce((sum, x) => sum + x.pcm.length / x.sampleRate, 0);
+          } else {
+            const merged = concatenatePcmChunks(
+              chChunks.map((x) => x.pcm),
+              sr
+            );
+            totalDur += merged.length / sr;
+            bytes =
+              format === 'mp3'
+                ? await encodeMp3BytesAsync(merged, sr, bitrate)
+                : encodeWavBytes(merged, sr);
+          }
           const chName = `${String(ch.index + 1).padStart(2, '0')}-${sanitizeFilename(ch.title)}.${format}`;
           zip.file(chName, bytes);
         }
+        setExportProgressLabel('Packaging ZIP…');
         const blob = await zip.generateAsync({ type: 'blob' });
         const filename = `${sanitizeFilename(customFilename || doc.title)}-chapters.zip`;
         useVocalisStore.getState().presentDownload(blob, 'application/zip', filename);
@@ -167,29 +189,46 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
         return;
       }
 
-      const orderedPcm = indices
-        .map((i) => pcmMap.get(i))
-        .filter((x): x is { pcm: Float32Array; sampleRate: number } => Boolean(x));
+      const ordered = indices
+        .map((i) => audioMap.get(i))
+        .filter(
+          (x): x is { pcm: Float32Array; sampleRate: number; mp3Bytes?: Uint8Array } => Boolean(x)
+        );
 
-      if (orderedPcm.length === 0) {
+      if (ordered.length === 0) {
         throw new Error('No synthesized audio available. Generate audio first.');
       }
 
-      const sampleRate = orderedPcm[0].sampleRate;
-      const mergedPcm = concatenatePcmChunks(
-        orderedPcm.map((x) => x.pcm),
-        sampleRate
-      );
+      const sampleRate = ordered[0].sampleRate;
+      const estimatedDurationSec = ordered.reduce((sum, x) => sum + x.pcm.length / x.sampleRate, 0);
 
       let bytes: Uint8Array;
       let mime: string;
       let headerValid: boolean;
 
       if (format === 'mp3') {
-        bytes = encodeMp3Bytes(mergedPcm, sampleRate, bitrate);
+        const allNativeMp3 = ordered.every((x) => x.mp3Bytes && x.mp3Bytes.byteLength > 0);
+        if (allNativeMp3 && bitrate === settings.defaultMp3Bitrate) {
+          setExportProgressLabel('Building MP3…');
+          bytes = concatMp3Bytes(ordered.map((x) => x.mp3Bytes!));
+        } else {
+          setExportProgressLabel('Encoding MP3…');
+          const mergedPcm = concatenatePcmChunks(
+            ordered.map((x) => x.pcm),
+            sampleRate
+          );
+          bytes = await encodeMp3BytesAsync(mergedPcm, sampleRate, bitrate, (ratio) =>
+            setExportProgressLabel(`Encoding MP3 ${Math.round(ratio * 100)}%…`)
+          );
+        }
         mime = 'audio/mpeg';
         headerValid = verifyMp3Header(bytes).valid;
       } else {
+        setExportProgressLabel('Building WAV…');
+        const mergedPcm = concatenatePcmChunks(
+          ordered.map((x) => x.pcm),
+          sampleRate
+        );
         bytes = encodeWavBytes(mergedPcm, sampleRate);
         mime = 'audio/wav';
         headerValid = verifyWavHeader(bytes).valid;
@@ -208,7 +247,7 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
           filename,
           format,
           sizeBytes: bytes.byteLength,
-          decodedDurationSec: decodeCheck.ok ? decodeCheck.durationSec : mergedPcm.length / sampleRate,
+          decodedDurationSec: decodeCheck.ok ? decodeCheck.durationSec : estimatedDurationSec,
           sampleRate: decodeCheck.sampleRate || sampleRate,
           headerValid,
           decodedValid: decodeCheck.ok,
@@ -227,6 +266,7 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
       });
     } finally {
       setIsExporting(false);
+      setExportProgressLabel('');
     }
   };
 
@@ -415,7 +455,7 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
               >
                 {isExporting ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin" /> Encoding Audio…
+                    <Loader2 className="h-4 w-4 animate-spin" /> {exportProgressLabel || 'Preparing Audio…'}
                   </>
                 ) : scope === 'batch-chapters' ? (
                   <>

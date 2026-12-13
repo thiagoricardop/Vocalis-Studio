@@ -1,6 +1,6 @@
 import type { AcademicOptions } from '../types';
 
-export const PREPROCESSING_VERSION = '1.1.0';
+export const PREPROCESSING_VERSION = '1.2.0';
 
 export const DEFAULT_ACADEMIC_OPTIONS: AcademicOptions = {
   skipReferences: false,
@@ -47,12 +47,19 @@ const MATH_SYMBOLS: Array<[RegExp, string]> = [
 
 /**
  * Strips Markdown syntax (#, ##, **, *, __, _, `, ~~, links, images, quotes,
- * horizontal rules, fenced code markers) so formatting characters are never
- * shown raw or spoken aloud by TTS, while preserving snake_case identifiers and
- * arithmetic operators like `2 * 3`.
+ * horizontal rules, fenced code markers, escaped symbols) so formatting characters
+ * are never shown raw or spoken aloud by TTS, while preserving snake_case identifiers
+ * and arithmetic operators like `2 * 3`.
  */
 export function stripMarkdownFormatting(input: string): string {
-  let text = input.replace(/\r\n/g, '\n');
+  let text = input
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/＃/g, '#');
+
+  // Unescape Markdown backslash escapes like \#, \*, \_, \-, \[
+  text = text.replace(/\\([#*_`~\[\]()>+\-!|])/g, '$1');
 
   // Remove fenced code block delimiter lines (```lang / ~~~) without dropping code body
   text = text.replace(/^[ \t]*(?:```+|~~~+)[^\n]*$/gm, '');
@@ -61,13 +68,13 @@ export function stripMarkdownFormatting(input: string): string {
   text = text.replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, '');
 
   // Strip leading Markdown heading markers (# through ######) and optional closing hashes
-  text = text.replace(/^[ \t]*#{1,6}(?:[ \t]+|(?=[A-Za-z\u00C0-\u024F]))(.+?)[ \t]*#*[ \t]*$/gm, '$1');
+  text = text.replace(/^[ \t]*#{1,6}(?:[ \t]+|(?=[^#\s]))(.+?)[ \t]*#*[ \t]*$/gm, '$1');
 
   // Strip leading blockquote markers
   text = text.replace(/^[ \t]*>[ \t]?/gm, '');
 
-  // Strip unordered list bullets at start of lines (-, *, +, •)
-  text = text.replace(/^[ \t]*[-*+•][ \t]+/gm, '');
+  // Strip unordered list bullets at start of lines (-, *, +, •) — never match **bold**
+  text = text.replace(/^[ \t]*(?:[-+•]|\*(?!\*))[ \t]+/gm, '');
 
   // Markdown images ![alt](url) -> alt
   text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1');

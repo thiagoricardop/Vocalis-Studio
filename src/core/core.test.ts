@@ -22,9 +22,11 @@ import {
   recommendAdaptiveChunkChars,
 } from './priorityQueue';
 import {
+  concatMp3Bytes,
   concatenatePcmChunks,
   decodeWavToPcmFloat32,
   encodeMp3Bytes,
+  encodeMp3BytesAsync,
   encodeWavBytes,
   validatePcmAudio,
   verifyMp3Header,
@@ -645,3 +647,155 @@ test('Edge TTS server helpers sanitize invisible/surrogate characters, split lon
   assert.equal(isAbortError(new DOMException('cancelled', 'AbortError')), true);
   assert.equal(isAbortError(new Error('other')), false);
 });
+
+test('Markdown symbols (#, ##, #1., fullwidth ＃, NBSP/ZWSP, standalone **bold**) auto-populate bookmarks and preserve manual bookmarks', () => {
+  const iosPastedDoc = `\uFEFF\u200B# PACCAR — VEHICLE SOFTWARE INTEGRATION ENGINEER
+＃ COMPLETE AUDIOBOOK INTERVIEW MASTERCLASS
+
+##\u00A01. ABOUT ME — TELL ME ABOUT YOURSELF
+
+**Question: Tell me about yourself.**
+
+My name is Thiago, I'm 27, and I moved to Santa Cruz about three months ago.
+
+#2. WHY PACCAR AND WHY THIS POSITION?
+
+**Question: Why do you want to work at PACCAR?**
+
+I like that it's a hands-on position where I can work with actual vehicle systems.`;
+
+  const doc = buildDocumentStructure({
+    id: 'doc_auto_bm',
+    title: 'PACCAR Prep',
+    rawText: iosPastedDoc,
+    sourceType: 'text',
+  });
+
+  // Auto-bookmarks should cover all headings and standalone bold questions without any Markdown symbols
+  assert.ok(doc.bookmarks.length >= 5, `Expected >=5 auto bookmarks, got ${doc.bookmarks.length}`);
+  assert.ok(doc.bookmarks.every((b) => b.auto === true));
+  const labels = doc.bookmarks.map((b) => b.label);
+  assert.ok(labels.includes('PACCAR — VEHICLE SOFTWARE INTEGRATION ENGINEER'));
+  assert.ok(labels.includes('1. ABOUT ME — TELL ME ABOUT YOURSELF'));
+  assert.ok(labels.includes('Question: Tell me about yourself.'));
+  assert.ok(labels.includes('2. WHY PACCAR AND WHY THIS POSITION?'));
+  assert.ok(labels.includes('Question: Why do you want to work at PACCAR?'));
+
+  for (const bm of doc.bookmarks) {
+    assert.equal(bm.label.includes('#'), false, `Bookmark leaked #: ${bm.label}`);
+    assert.equal(bm.label.includes('＃'), false, `Bookmark leaked fullwidth ＃: ${bm.label}`);
+    assert.equal(bm.label.includes('**'), false, `Bookmark leaked **: ${bm.label}`);
+    assert.ok(doc.paragraphs.some((p) => p.id === bm.paragraphId), `Missing paragraph for ${bm.label}`);
+  }
+
+  // Rebuilding with an existing manual bookmark + previous auto bookmarks must keep manual and not duplicate auto
+  const lastPara = doc.paragraphs[doc.paragraphs.length - 1];
+  const manualBookmark = {
+    id: 'bm_manual_1',
+    label: 'My custom note',
+    chunkIndex: 0,
+    paragraphId: lastPara.id,
+    sentenceId: lastPara.sentenceIds[0] ?? '',
+    createdAt: Date.now(),
+  };
+  const rebuilt = buildDocumentStructure({
+    id: 'doc_auto_bm',
+    title: 'PACCAR Prep',
+    rawText: iosPastedDoc,
+    sourceType: 'text',
+    bookmarks: [...doc.bookmarks, manualBookmark],
+  });
+
+  assert.equal(
+    rebuilt.bookmarks.filter((b) => b.id === 'bm_manual_1').length,
+    1,
+    'Manual bookmark must be preserved'
+  );
+  assert.equal(
+    rebuilt.bookmarks.filter((b) => b.auto).length,
+    doc.bookmarks.length,
+    'Auto bookmarks must not duplicate on rebuild'
+  );
+});
+
+test('concatMp3Bytes strips embedded ID3 tags cleanly and encodeMp3BytesAsync encodes without blocking', async () => {
+  const mp3A = encodeMp3Bytes(makeSinePcm(0.4, 24000, 440), 24000, 128);
+  const mp3B = encodeMp3Bytes(makeSinePcm(0.4, 24000, 520), 24000, 128);
+
+  // Prefix mp3B with a synthetic 10-byte ID3v2 header + 16-byte payload + trailing 128-byte ID3v1 tag
+  const id3v2 = new Uint8Array(26);
+  id3v2[0] = 0x49; // 'I'
+  id3v2[1] = 0x44; // 'D'
+  id3v2[2] = 0x33; // '3'
+  id3v2[3] = 3;
+  id3v2[9] = 16; // syncsafe payload size = 16
+  const id3v1 = new Uint8Array(128);
+  id3v1[0] = 0x54; // 'T'
+  id3v1[1] = 0x41; // 'A'
+  id3v1[2] = 0x47; // 'G'
+  const taggedB = new Uint8Array(id3v2.length + mp3B.length + id3v1.length);
+  taggedB.set(id3v2, 0);
+  taggedB.set(mp3B, id3v2.length);
+  taggedB.set(id3v1, id3v2.length + mp3B.length);
+
+  const combined = concatMp3Bytes([mp3A, taggedB]);
+  assert.equal(verifyMp3Header(combined).valid, true);
+  // Stripping the synthetic ID3v2 (26B) + ID3v1 (128B) leaves exact frame payload sum
+  assert.equal(combined.byteLength, mp3A.byteLength + mp3B.byteLength);
+
+  // Async non-blocking encoder reports progress and produces verified MP3
+  const progressEvents: number[] = [];
+  const asyncMp3 = await encodeMp3BytesAsync(makeSinePcm(0.6, 24000, 440), 24000, 128, (p) => {
+    progressEvents.push(p);
+  });
+  assert.equal(verifyMp3Header(asyncMp3).valid, true);
+  assert.ok(progressEvents.length >= 1);
+  assert.equal(progressEvents[progressEvents.length - 1], 1);
+});
+
+test('iOS keep-alive WAV uses ultra-quiet non-zero dither and auto-download is skipped on Apple touch devices', async () => {
+  const { buildKeepAliveWavBytes } = await import('../engines/iosAudioSession');
+  const { shouldAutoTriggerAnchorDownload } = await import('../utils/download');
+
+  const keepAlive = buildKeepAliveWavBytes(2.0, 8000);
+  const header = verifyWavHeader(keepAlive);
+  assert.equal(header.valid, true);
+  assert.equal(header.sampleRate, 8000);
+  assert.ok(Math.abs(header.durationSec - 2.0) < 0.02);
+
+  const decoded = decodeWavToPcmFloat32(keepAlive);
+  let maxAbs = 0;
+  for (let i = 0; i < decoded.pcm.length; i++) {
+    const a = Math.abs(decoded.pcm[i]);
+    if (a > maxAbs) maxAbs = a;
+  }
+  // Must be non-zero (1-LSB dither so iOS CoreAudio doesn't suspend) yet completely inaudible (< -80 dBFS)
+  assert.ok(maxAbs > 0 && maxAbs < 0.0001, `Unexpected keep-alive peak amplitude: ${maxAbs}`);
+
+  // iPhone / iPad must skip automatic a.click() so iOS Safari doesn't hijack the tab into QuickTime
+  assert.equal(
+    shouldAutoTriggerAnchorDownload(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+      'iPhone',
+      5
+    ),
+    false
+  );
+  assert.equal(
+    shouldAutoTriggerAnchorDownload(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36',
+      'Linux armv8l',
+      5
+    ),
+    true
+  );
+  assert.equal(
+    shouldAutoTriggerAnchorDownload(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      'MacIntel',
+      0
+    ),
+    true
+  );
+});
+

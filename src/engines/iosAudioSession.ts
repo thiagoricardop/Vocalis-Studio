@@ -53,6 +53,21 @@ export function buildSilentWavBytes(durationSec = 0.5, sampleRate = 8000): Uint8
   return encodeWavBytes(new Float32Array(sampleCount), sampleRate);
 }
 
+/**
+ * Generates a 2-second inaudible (~ -89 dBFS, 1-LSB) RIFF/WAVE keep-alive buffer.
+ * iOS 17/18 CoreAudio/WebKit can suspend background audio sessions if fed pure
+ * digital zero for several seconds during inter-chunk buffering; 1-LSB dither is
+ * completely silent to human ears while keeping the hardware audio session active.
+ */
+export function buildKeepAliveWavBytes(durationSec = 2.0, sampleRate = 8000): Uint8Array {
+  const sampleCount = Math.max(160, Math.round(durationSec * sampleRate));
+  const pcm = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    pcm[i] = i % 2 === 0 ? 0.000035 : -0.000035;
+  }
+  return encodeWavBytes(pcm, sampleRate);
+}
+
 let sharedCtx: AudioContext | null = null;
 let silentWavUrl: string | null = null;
 let primaryAudioEl: PitchPreservingAudioElement | null = null;
@@ -102,7 +117,7 @@ export function getSharedAudioContext(): AudioContext {
 
 export function getSilentWavUrl(): string {
   if (!silentWavUrl) {
-    const wavBytes = buildSilentWavBytes(0.5, 8000);
+    const wavBytes = buildKeepAliveWavBytes(2.0, 8000);
     const wavBuffer = new ArrayBuffer(wavBytes.byteLength);
     new Uint8Array(wavBuffer).set(wavBytes);
     const blob = new Blob([wavBuffer], { type: 'audio/wav' });
@@ -122,6 +137,20 @@ export function configurePreservesPitch(audio: HTMLAudioElement): void {
   }
 }
 
+function attachPersistentAudioToDom(audio: HTMLAudioElement): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  if (!audio.isConnected) {
+    audio.setAttribute('aria-hidden', 'true');
+    audio.tabIndex = -1;
+    audio.style.position = 'fixed';
+    audio.style.width = '0px';
+    audio.style.height = '0px';
+    audio.style.opacity = '0';
+    audio.style.pointerEvents = 'none';
+    document.body.appendChild(audio);
+  }
+}
+
 function createPersistentAudioElement(role: 'primary' | 'clip'): PitchPreservingAudioElement {
   const audio = document.createElement('audio') as PitchPreservingAudioElement;
   audio.preload = 'auto';
@@ -134,6 +163,7 @@ function createPersistentAudioElement(role: 'primary' | 'clip'): PitchPreserving
   audio.dataset.vocalisState = 'idle';
   audio.playsInline = true;
   configurePreservesPitch(audio);
+  attachPersistentAudioToDom(audio);
   return audio;
 }
 

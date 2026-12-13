@@ -94,7 +94,7 @@ export function PlayerBar() {
   return (
     <footer
       aria-label="Audio playback controls"
-      className="shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-4 py-2.5"
+      className="shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-3 sm:px-4 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]"
     >
       <div className="max-w-[1440px] mx-auto flex flex-col gap-2">
         {/* Progress & Seek Scrubber */}
@@ -224,7 +224,7 @@ export function PlayerBar() {
                 aria-label="Playback speed"
                 value={playbackRate}
                 onChange={(e) => setPlaybackRate(Number(e.target.value))}
-                className="px-2 py-1 text-xs font-mono tabular-nums rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
+                className="px-2 py-1 text-base sm:text-xs font-mono tabular-nums rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
               >
                 {SPEED_PRESETS.map((rate) => (
                   <option key={rate} value={rate}>

@@ -21,8 +21,9 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
+  concatMp3Bytes,
   concatenatePcmChunks,
-  encodeMp3Bytes,
+  encodeMp3BytesAsync,
   encodeWavBytes,
   verifyMp3Header,
   verifyWavHeader,
@@ -94,6 +95,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
   const [leftDrawerMobileOpen, setLeftDrawerMobileOpen] = useState(false);
   const [rightPanelMobileOpen, setRightPanelMobileOpen] = useState(false);
   const [isQuickDownloading, setIsQuickDownloading] = useState(false);
+  const [downloadProgressLabel, setDownloadProgressLabel] = useState('');
 
   // Undo/Redo local editor history
   const [editDraft, setEditDraft] = useState(doc?.rawText ?? '');
@@ -234,32 +236,59 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
     }
 
     setIsQuickDownloading(true);
+    setDownloadProgressLabel('Preparing audio…');
     try {
       const indices = targetDoc.chunks.map((c) => c.index);
-      const pcmMap = await synthesizeMissingChunksForExport(indices);
+      const audioMap = await synthesizeMissingChunksForExport(indices, (completed, total) => {
+        if (total > 1) {
+          setDownloadProgressLabel(
+            completed < total ? `Preparing ${completed + 1}/${total}…` : 'Finalizing file…'
+          );
+        } else {
+          setDownloadProgressLabel('Preparing audio…');
+        }
+      });
       const ordered = indices
-        .map((i) => pcmMap.get(i))
-        .filter((x): x is { pcm: Float32Array; sampleRate: number } => Boolean(x));
+        .map((i) => audioMap.get(i))
+        .filter(
+          (x): x is { pcm: Float32Array; sampleRate: number; mp3Bytes?: Uint8Array } => Boolean(x)
+        );
 
       if (ordered.length === 0) {
         throw new Error('No synthesized audio available to download.');
       }
 
       const sampleRate = ordered[0].sampleRate;
-      const mergedPcm = concatenatePcmChunks(
-        ordered.map((x) => x.pcm),
-        sampleRate
-      );
-
       let bytes: Uint8Array;
       let mime: string;
       let valid: boolean;
 
       if (exportFormat === 'mp3') {
-        bytes = encodeMp3Bytes(mergedPcm, sampleRate, settings.defaultMp3Bitrate);
+        const allHaveNativeMp3 = ordered.every((x) => x.mp3Bytes && x.mp3Bytes.byteLength > 0);
+        if (allHaveNativeMp3) {
+          setDownloadProgressLabel('Building MP3…');
+          bytes = concatMp3Bytes(ordered.map((x) => x.mp3Bytes!));
+        } else {
+          setDownloadProgressLabel('Encoding MP3…');
+          const mergedPcm = concatenatePcmChunks(
+            ordered.map((x) => x.pcm),
+            sampleRate
+          );
+          bytes = await encodeMp3BytesAsync(
+            mergedPcm,
+            sampleRate,
+            settings.defaultMp3Bitrate,
+            (ratio) => setDownloadProgressLabel(`Encoding MP3 ${Math.round(ratio * 100)}%…`)
+          );
+        }
         mime = 'audio/mpeg';
         valid = verifyMp3Header(bytes).valid;
       } else {
+        setDownloadProgressLabel('Building WAV…');
+        const mergedPcm = concatenatePcmChunks(
+          ordered.map((x) => x.pcm),
+          sampleRate
+        );
         bytes = encodeWavBytes(mergedPcm, sampleRate);
         mime = 'audio/wav';
         valid = verifyWavHeader(bytes).valid;
@@ -275,7 +304,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
 
       setNotice({
         type: 'success',
-        message: `${filename} (${formatBytes(bytes.byteLength)}) is ready — tap Save File if download didn't start automatically.`,
+        message: `${filename} (${formatBytes(bytes.byteLength)}) is ready — tap Save to Files or Save File above.`,
       });
     } catch (err) {
       setNotice({
@@ -284,6 +313,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
       });
     } finally {
       setIsQuickDownloading(false);
+      setDownloadProgressLabel('');
     }
   };
 
@@ -341,7 +371,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
               id="locale-select"
               value={languageFilter}
               onChange={(e) => setLanguageFilter(e.target.value)}
-              className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
+              className="w-full px-3 py-2 text-base sm:text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
             >
               <option value="all">All languages ({locales.length})</option>
               {locales.map((loc) => (
@@ -377,7 +407,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
             id="voice-select"
             value={selectedVoiceId}
             onChange={(e) => setSelectedVoiceId(e.target.value)}
-            className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
+            className="w-full px-3 py-2 text-base sm:text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
           >
             {voices.map((v) => (
               <option key={v.id} value={v.id}>
@@ -490,12 +520,12 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
             type="button"
             disabled={isQuickDownloading}
             onClick={() => void handleQuickDownload()}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold rounded-lg border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-950/70 disabled:opacity-50 transition-colors whitespace-nowrap"
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold rounded-lg border border-indigo-200 dark:border-indigo-900 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/80 dark:hover:bg-indigo-950/70 disabled:opacity-60 transition-colors whitespace-nowrap"
           >
             {isQuickDownloading ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
-                Encoding {exportFormat.toUpperCase()}…
+                {downloadProgressLabel || `Preparing ${exportFormat.toUpperCase()}…`}
               </>
             ) : (
               <>
@@ -550,7 +580,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
             <button
               type="button"
               onClick={() => {
-                if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                if (typeof window !== 'undefined' && window.innerWidth < 1024) {
                   setLeftDrawerMobileOpen((prev) => !prev);
                 } else {
                   toggleChapterSidebar();
@@ -558,14 +588,13 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
               }}
               aria-label="Toggle chapters and bookmarks"
               title="Chapters & Bookmarks"
-              className="relative inline-flex items-center justify-center p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
+              className="relative inline-flex items-center gap-1 px-1.5 py-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
             >
               <ListTree className="h-4 w-4" />
               {doc.bookmarks.length > 0 && (
-                <span
-                  aria-hidden="true"
-                  className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-indigo-600"
-                />
+                <span className="text-[10px] font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
+                  {doc.bookmarks.length}
+                </span>
               )}
             </button>
           )}
@@ -684,9 +713,9 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
           </div>
         )}
 
-        {/* Left Collapsible Chapter & Bookmark Sidebar (Desktop) */}
+        {/* Left Collapsible Chapter & Bookmark Sidebar (Desktop >= lg) */}
         {doc && chapterSidebarOpen && (
-          <aside className="hidden md:flex w-56 shrink-0 flex-col border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 overflow-y-auto p-4 space-y-6">
+          <aside className="hidden lg:flex w-56 shrink-0 flex-col border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 overflow-y-auto p-4 space-y-6">
             <div>
               <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-2">
                 Chapters ({doc.chapters.length})
@@ -732,28 +761,36 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
               </div>
               {doc.bookmarks.length === 0 ? (
                 <p className="text-xs text-zinc-500 dark:text-zinc-500">
-                  Save your reading position with the bookmark icon above.
+                  Use #, ##, or ** headings for automatic bookmarks, or tap Add above.
                 </p>
               ) : (
-                <div className="space-y-1.5">
+                <div className="space-y-1">
                   {doc.bookmarks.map((bm) => (
                     <div
                       key={bm.id}
-                      className="group flex items-start justify-between gap-1 px-2 py-1.5 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-900"
+                      className={cn(
+                        'group flex items-start justify-between gap-1 px-2 py-1.5 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-900',
+                        bm.auto && (bm.level ?? 1) >= 3 && 'pl-4'
+                      )}
                     >
                       <button
                         type="button"
                         onClick={() => jumpToBookmark(bm)}
-                        className="text-left text-xs text-zinc-700 dark:text-zinc-300 hover:text-indigo-600 dark:hover:text-indigo-400 line-clamp-2 flex items-start gap-1.5"
+                        className="text-left text-xs text-zinc-700 dark:text-zinc-300 hover:text-indigo-600 dark:hover:text-indigo-400 line-clamp-2 flex items-start gap-1.5 flex-1 min-w-0"
                       >
-                        <Bookmark className="h-3 w-3 mt-0.5 shrink-0 text-indigo-500" />
-                        <span>{bm.label}</span>
+                        <Bookmark
+                          className={cn(
+                            'h-3 w-3 mt-0.5 shrink-0',
+                            bm.auto ? 'text-indigo-400' : 'text-indigo-600 fill-indigo-600/20'
+                          )}
+                        />
+                        <span className="leading-snug">{bm.label}</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => deleteBookmark(bm.id)}
                         aria-label={`Delete bookmark ${bm.label}`}
-                        className="opacity-0 group-hover:opacity-100 p-0.5 text-zinc-400 hover:text-red-500"
+                        className="opacity-0 group-hover:opacity-100 p-0.5 text-zinc-400 hover:text-red-500 shrink-0"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -765,9 +802,9 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
           </aside>
         )}
 
-        {/* Left Chapters & Bookmarks Slide-Over Drawer (Mobile Portrait & Landscape < md) */}
+        {/* Left Chapters & Bookmarks Slide-Over Drawer (Mobile Portrait & Landscape < lg) */}
         {doc && leftDrawerMobileOpen && (
-          <div className="fixed inset-0 z-50 md:hidden flex">
+          <div className="fixed inset-0 z-50 lg:hidden flex">
             <div
               className="fixed inset-0 bg-zinc-950/40"
               onClick={() => setLeftDrawerMobileOpen(false)}
@@ -838,14 +875,17 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                   </div>
                   {doc.bookmarks.length === 0 ? (
                     <p className="text-xs text-zinc-500 dark:text-zinc-500">
-                      Tap &ldquo;Add Bookmark&rdquo; or the bookmark icon in the top bar to save your place.
+                      Use #, ##, or ** headings for automatic bookmarks, or tap &ldquo;Add Bookmark&rdquo; above.
                     </p>
                   ) : (
                     <div className="space-y-1.5">
                       {doc.bookmarks.map((bm) => (
                         <div
                           key={bm.id}
-                          className="flex items-start justify-between gap-2 px-2 py-2 rounded-md bg-zinc-50 dark:bg-zinc-900/70"
+                          className={cn(
+                            'flex items-start justify-between gap-2 px-2 py-2 rounded-md bg-zinc-50 dark:bg-zinc-900/70',
+                            bm.auto && (bm.level ?? 1) >= 3 && 'pl-4'
+                          )}
                         >
                           <button
                             type="button"
@@ -855,8 +895,13 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                             }}
                             className="text-left text-xs text-zinc-800 dark:text-zinc-200 hover:text-indigo-600 dark:hover:text-indigo-400 line-clamp-2 flex items-start gap-1.5 flex-1 min-w-0"
                           >
-                            <Bookmark className="h-3.5 w-3.5 mt-0.5 shrink-0 text-indigo-500" />
-                            <span>{bm.label}</span>
+                            <Bookmark
+                              className={cn(
+                                'h-3.5 w-3.5 mt-0.5 shrink-0',
+                                bm.auto ? 'text-indigo-400' : 'text-indigo-600 fill-indigo-600/20'
+                              )}
+                            />
+                            <span className="leading-snug">{bm.label}</span>
                           </button>
                           <button
                             type="button"
@@ -1193,7 +1238,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                 onChange={(e) => handleEditorChange(e.target.value)}
                 onBlur={commitEditorChanges}
                 placeholder="Paste or type your text here, or drop a PDF, EPUB, DOCX, Markdown, HTML, or TXT file anywhere on this page…"
-                className="flex-1 w-full p-4 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-sm leading-relaxed text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 resize-none font-sans"
+                className="flex-1 w-full p-4 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-base sm:text-sm leading-relaxed text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 resize-none font-sans"
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-3 text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
