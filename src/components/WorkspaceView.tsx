@@ -9,7 +9,9 @@ import {
   ListTree,
   Loader2,
   Play,
+  ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Sun,
   Moon,
@@ -67,6 +69,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
   const toggleTheme = useVocalisStore((s) => s.toggleTheme);
 
   const createNewDocument = useVocalisStore((s) => s.createNewDocument);
+  const loadSampleAndPlay = useVocalisStore((s) => s.loadSampleAndPlay);
   const updateActiveDocumentText = useVocalisStore((s) => s.updateActiveDocumentText);
   const selectSentence = useVocalisStore((s) => s.selectSentence);
   const generateAndPlay = useVocalisStore((s) => s.generateAndPlay);
@@ -591,9 +594,9 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
               className="relative inline-flex items-center gap-1 px-1.5 py-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
             >
               <ListTree className="h-4 w-4" />
-              {doc.bookmarks.length > 0 && (
+              {doc.chapters.length > 1 && (
                 <span className="text-[10px] font-semibold tabular-nums text-indigo-600 dark:text-indigo-400">
-                  {doc.bookmarks.length}
+                  {doc.chapters.length}
                 </span>
               )}
             </button>
@@ -718,30 +721,53 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
           <aside className="hidden lg:flex w-56 shrink-0 flex-col border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 overflow-y-auto p-4 space-y-6">
             <div>
               <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-2">
-                Chapters ({doc.chapters.length})
+                Chapters &amp; Sections ({doc.chapters.length})
               </div>
-              <div className="space-y-1">
-                {doc.chapters.map((ch) => {
-                  const firstParaId = ch.paragraphIds[0];
-                  const isCurrent = doc.chunks[activeChunkIndex]?.chapterId === ch.id;
-                  return (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      onClick={() => {
-                        if (firstParaId) void playFromParagraph(firstParaId);
-                      }}
-                      className={cn(
-                        'w-full text-left px-2.5 py-2 text-xs rounded-md transition-colors',
-                        isCurrent
-                          ? 'bg-white dark:bg-zinc-900 text-indigo-700 dark:text-indigo-300 font-medium border border-zinc-200 dark:border-zinc-800'
-                          : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100'
-                      )}
-                    >
-                      <span className="line-clamp-2 leading-snug">{ch.title}</span>
-                    </button>
-                  );
-                })}
+              <div className="space-y-0.5">
+                {(() => {
+                  const minLevel = Math.min(...doc.chapters.map((c) => c.level ?? 1));
+                  return doc.chapters.map((ch) => {
+                    const firstParaId = ch.paragraphIds[0];
+                    const isCurrent = doc.chunks[activeChunkIndex]?.chapterId === ch.id;
+                    const depth = Math.max(0, Math.min(4, (ch.level ?? 1) - minLevel));
+                    const indentClass =
+                      depth === 0
+                        ? 'pl-2.5'
+                        : depth === 1
+                          ? 'pl-5'
+                          : depth === 2
+                            ? 'pl-7'
+                            : depth === 3
+                              ? 'pl-9'
+                              : 'pl-11';
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => {
+                          if (firstParaId) void playFromParagraph(firstParaId);
+                        }}
+                        className={cn(
+                          'w-full text-left pr-2.5 py-1.5 rounded-md transition-colors relative',
+                          indentClass,
+                          depth === 0 ? 'text-xs font-medium' : depth === 1 ? 'text-xs' : 'text-[11px]',
+                          isCurrent
+                            ? 'bg-white dark:bg-zinc-900 text-indigo-700 dark:text-indigo-300 font-medium border border-zinc-200 dark:border-zinc-800'
+                            : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-100'
+                        )}
+                      >
+                        {depth > 0 && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute top-1.5 bottom-1.5 w-px bg-zinc-200 dark:bg-zinc-800"
+                            style={{ left: `${depth * 10 + 4}px` }}
+                          />
+                        )}
+                        <span className="line-clamp-2 leading-snug">{ch.title}</span>
+                      </button>
+                    );
+                  });
+                })()}
               </div>
             </div>
 
@@ -761,29 +787,21 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
               </div>
               {doc.bookmarks.length === 0 ? (
                 <p className="text-xs text-zinc-500 dark:text-zinc-500">
-                  Use #, ##, or ** headings for automatic bookmarks, or tap Add above.
+                  Click Add or the bookmark icon in the top bar to save your place.
                 </p>
               ) : (
                 <div className="space-y-1">
                   {doc.bookmarks.map((bm) => (
                     <div
                       key={bm.id}
-                      className={cn(
-                        'group flex items-start justify-between gap-1 px-2 py-1.5 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-900',
-                        bm.auto && (bm.level ?? 1) >= 3 && 'pl-4'
-                      )}
+                      className="group flex items-start justify-between gap-1 px-2 py-1.5 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-900"
                     >
                       <button
                         type="button"
                         onClick={() => jumpToBookmark(bm)}
                         className="text-left text-xs text-zinc-700 dark:text-zinc-300 hover:text-indigo-600 dark:hover:text-indigo-400 line-clamp-2 flex items-start gap-1.5 flex-1 min-w-0"
                       >
-                        <Bookmark
-                          className={cn(
-                            'h-3 w-3 mt-0.5 shrink-0',
-                            bm.auto ? 'text-indigo-400' : 'text-indigo-600 fill-indigo-600/20'
-                          )}
-                        />
+                        <Bookmark className="h-3 w-3 mt-0.5 shrink-0 text-indigo-600 fill-indigo-600/20" />
                         <span className="leading-snug">{bm.label}</span>
                       </button>
                       <button
@@ -831,31 +849,54 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
               <div className="flex-1 overflow-y-auto p-4 space-y-6">
                 <div>
                   <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-2">
-                    Chapters ({doc.chapters.length})
+                    Chapters &amp; Sections ({doc.chapters.length})
                   </div>
-                  <div className="space-y-1">
-                    {doc.chapters.map((ch) => {
-                      const firstParaId = ch.paragraphIds[0];
-                      const isCurrent = doc.chunks[activeChunkIndex]?.chapterId === ch.id;
-                      return (
-                        <button
-                          key={ch.id}
-                          type="button"
-                          onClick={() => {
-                            if (firstParaId) void playFromParagraph(firstParaId);
-                            setLeftDrawerMobileOpen(false);
-                          }}
-                          className={cn(
-                            'w-full text-left px-2.5 py-2 text-xs rounded-md transition-colors',
-                            isCurrent
-                              ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-medium border border-indigo-200 dark:border-indigo-900'
-                              : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900'
-                          )}
-                        >
-                          <span className="line-clamp-2 leading-snug">{ch.title}</span>
-                        </button>
-                      );
-                    })}
+                  <div className="space-y-0.5">
+                    {(() => {
+                      const minLevel = Math.min(...doc.chapters.map((c) => c.level ?? 1));
+                      return doc.chapters.map((ch) => {
+                        const firstParaId = ch.paragraphIds[0];
+                        const isCurrent = doc.chunks[activeChunkIndex]?.chapterId === ch.id;
+                        const depth = Math.max(0, Math.min(4, (ch.level ?? 1) - minLevel));
+                        const indentClass =
+                          depth === 0
+                            ? 'pl-2.5'
+                            : depth === 1
+                              ? 'pl-5'
+                              : depth === 2
+                                ? 'pl-7'
+                                : depth === 3
+                                  ? 'pl-9'
+                                  : 'pl-11';
+                        return (
+                          <button
+                            key={ch.id}
+                            type="button"
+                            onClick={() => {
+                              if (firstParaId) void playFromParagraph(firstParaId);
+                              setLeftDrawerMobileOpen(false);
+                            }}
+                            className={cn(
+                              'w-full text-left pr-2.5 py-2 rounded-md transition-colors relative',
+                              indentClass,
+                              depth === 0 ? 'text-xs font-medium' : depth === 1 ? 'text-xs' : 'text-[11px]',
+                              isCurrent
+                                ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-medium border border-indigo-200 dark:border-indigo-900'
+                                : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900'
+                            )}
+                          >
+                            {depth > 0 && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute top-2 bottom-2 w-px bg-zinc-200 dark:bg-zinc-800"
+                                style={{ left: `${depth * 10 + 4}px` }}
+                              />
+                            )}
+                            <span className="line-clamp-2 leading-snug">{ch.title}</span>
+                          </button>
+                        );
+                      });
+                    })()}
                   </div>
                 </div>
 
@@ -875,17 +916,14 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                   </div>
                   {doc.bookmarks.length === 0 ? (
                     <p className="text-xs text-zinc-500 dark:text-zinc-500">
-                      Use #, ##, or ** headings for automatic bookmarks, or tap &ldquo;Add Bookmark&rdquo; above.
+                      Tap &ldquo;Add Bookmark&rdquo; or the bookmark icon in the top bar to save your place.
                     </p>
                   ) : (
                     <div className="space-y-1.5">
                       {doc.bookmarks.map((bm) => (
                         <div
                           key={bm.id}
-                          className={cn(
-                            'flex items-start justify-between gap-2 px-2 py-2 rounded-md bg-zinc-50 dark:bg-zinc-900/70',
-                            bm.auto && (bm.level ?? 1) >= 3 && 'pl-4'
-                          )}
+                          className="flex items-start justify-between gap-2 px-2 py-2 rounded-md bg-zinc-50 dark:bg-zinc-900/70"
                         >
                           <button
                             type="button"
@@ -895,12 +933,7 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                             }}
                             className="text-left text-xs text-zinc-800 dark:text-zinc-200 hover:text-indigo-600 dark:hover:text-indigo-400 line-clamp-2 flex items-start gap-1.5 flex-1 min-w-0"
                           >
-                            <Bookmark
-                              className={cn(
-                                'h-3.5 w-3.5 mt-0.5 shrink-0',
-                                bm.auto ? 'text-indigo-400' : 'text-indigo-600 fill-indigo-600/20'
-                              )}
-                            />
+                            <Bookmark className="h-3.5 w-3.5 mt-0.5 shrink-0 text-indigo-600 fill-indigo-600/20" />
                             <span className="leading-snug">{bm.label}</span>
                           </button>
                           <button
@@ -1121,7 +1154,11 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                         {/* Unobtrusive "Play from here" action on hover, focus, or selection */}
                         <div className="font-sans flex items-center justify-between mb-1">
                           <span className="text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
-                            {isHeading ? 'Section' : `¶ ${para.index + 1}`}
+                            {isHeading
+                              ? (para.headingLevel ?? 2) <= 2
+                                ? 'Section'
+                                : 'Subsection'
+                              : `¶ ${para.index + 1}`}
                           </span>
                           <button
                             type="button"
@@ -1145,7 +1182,13 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                         <div
                           className={cn(
                             isHeading &&
-                              'font-sans font-semibold tracking-tight text-zinc-900 dark:text-zinc-50 text-xl sm:text-2xl leading-snug',
+                              ((para.headingLevel ?? 2) === 1
+                                ? 'font-sans font-bold tracking-tight text-zinc-900 dark:text-zinc-50 text-2xl sm:text-3xl leading-tight'
+                                : (para.headingLevel ?? 2) === 2
+                                  ? 'font-sans font-semibold tracking-tight text-zinc-900 dark:text-zinc-50 text-xl sm:text-2xl leading-snug'
+                                  : (para.headingLevel ?? 2) === 3
+                                    ? 'font-sans font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 text-lg sm:text-xl leading-snug'
+                                    : 'font-sans font-semibold text-zinc-800 dark:text-zinc-200 text-base sm:text-lg leading-snug'),
                             para.type === 'quote' && 'italic text-zinc-700 dark:text-zinc-300 pl-4 border-l border-zinc-300 dark:border-zinc-700',
                             !isHeading && 'text-zinc-800 dark:text-zinc-200'
                           )}
@@ -1218,6 +1261,16 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                   >
                     Redo
                   </button>
+                  {!doc && !editDraft.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void loadSampleAndPlay()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 font-medium rounded-md border border-indigo-200 dark:border-indigo-900 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors whitespace-nowrap"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      Try a Sample
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={!editDraft.trim()}
@@ -1249,9 +1302,18 @@ export function WorkspaceView({ onOpenMobileMenu }: WorkspaceViewProps) {
                 <span>
                   {doc
                     ? 'Editing invalidates only modified paragraphs; untouched audio chunks stay cached.'
-                    : 'Use # Headings for chapters, or click Import above to load a file.'}
+                    : 'Use #, ##, ###, #### headings for chapters and subsections, or click Import above.'}
                 </span>
               </div>
+
+              {!doc && (
+                <p className="mt-2.5 flex items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  <span>
+                    Private by design — your documents stay locally in your browser; text is sent only to synthesize speech and is never stored on a server.
+                  </span>
+                </p>
+              )}
             </div>
           )}
         </div>

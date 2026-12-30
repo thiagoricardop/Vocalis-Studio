@@ -648,47 +648,64 @@ test('Edge TTS server helpers sanitize invisible/surrogate characters, split lon
   assert.equal(isAbortError(new Error('other')), false);
 });
 
-test('Markdown symbols (#, ##, #1., fullwidth ＃, NBSP/ZWSP, standalone **bold**) auto-populate bookmarks and preserve manual bookmarks', () => {
+test('Markdown headings (#, ##1, ###1.1, ####1.1.1, fullwidth ＃, NBSP/ZWSP) organize into nested chapters & subsections with zero automatic bookmarks', () => {
   const iosPastedDoc = `\uFEFF\u200B# PACCAR — VEHICLE SOFTWARE INTEGRATION ENGINEER
 ＃ COMPLETE AUDIOBOOK INTERVIEW MASTERCLASS
 
-##\u00A01. ABOUT ME — TELL ME ABOUT YOURSELF
+##1. ABOUT ME — TELL ME ABOUT YOURSELF
 
 **Question: Tell me about yourself.**
 
 My name is Thiago, I'm 27, and I moved to Santa Cruz about three months ago.
 
-#2. WHY PACCAR AND WHY THIS POSITION?
+###1.1 Academic Background
+
+I completed Electrical Engineering in Brazil and Automotive Software Development with Stellantis.
+
+####1.1.1 Embedded Vehicle Controller Project
+
+We built a C-based vehicle controller using POSIX communication on a Raspberry Pi test rig.
+
+##\u00A02. WHY PACCAR AND WHY THIS POSITION?
 
 **Question: Why do you want to work at PACCAR?**
 
 I like that it's a hands-on position where I can work with actual vehicle systems.`;
 
   const doc = buildDocumentStructure({
-    id: 'doc_auto_bm',
+    id: 'doc_nested_chapters',
     title: 'PACCAR Prep',
     rawText: iosPastedDoc,
     sourceType: 'text',
   });
 
-  // Auto-bookmarks should cover all headings and standalone bold questions without any Markdown symbols
-  assert.ok(doc.bookmarks.length >= 5, `Expected >=5 auto bookmarks, got ${doc.bookmarks.length}`);
-  assert.ok(doc.bookmarks.every((b) => b.auto === true));
-  const labels = doc.bookmarks.map((b) => b.label);
-  assert.ok(labels.includes('PACCAR — VEHICLE SOFTWARE INTEGRATION ENGINEER'));
-  assert.ok(labels.includes('1. ABOUT ME — TELL ME ABOUT YOURSELF'));
-  assert.ok(labels.includes('Question: Tell me about yourself.'));
-  assert.ok(labels.includes('2. WHY PACCAR AND WHY THIS POSITION?'));
-  assert.ok(labels.includes('Question: Why do you want to work at PACCAR?'));
+  // Chapters & subsections must preserve exact hierarchy levels (#, ##, ###, ####)
+  assert.equal(doc.chapters.length, 5);
+  assert.deepEqual(
+    doc.chapters.map((c) => ({ title: c.title, level: c.level })),
+    [
+      { title: 'PACCAR — VEHICLE SOFTWARE INTEGRATION ENGINEER', level: 1 },
+      { title: '1. ABOUT ME — TELL ME ABOUT YOURSELF', level: 2 },
+      { title: '1.1 Academic Background', level: 3 },
+      { title: '1.1.1 Embedded Vehicle Controller Project', level: 4 },
+      { title: '2. WHY PACCAR AND WHY THIS POSITION?', level: 2 },
+    ]
+  );
 
-  for (const bm of doc.bookmarks) {
-    assert.equal(bm.label.includes('#'), false, `Bookmark leaked #: ${bm.label}`);
-    assert.equal(bm.label.includes('＃'), false, `Bookmark leaked fullwidth ＃: ${bm.label}`);
-    assert.equal(bm.label.includes('**'), false, `Bookmark leaked **: ${bm.label}`);
-    assert.ok(doc.paragraphs.some((p) => p.id === bm.paragraphId), `Missing paragraph for ${bm.label}`);
+  // Zero automatic bookmarks — bookmarks are strictly user-created!
+  assert.equal(doc.bookmarks.length, 0);
+
+  // No #, ＃, or ** symbols leak into chapter titles, paragraphs, or speech chunks
+  for (const ch of doc.chapters) {
+    assert.equal(ch.title.includes('#'), false, `Chapter leaked #: ${ch.title}`);
+    assert.equal(ch.title.includes('＃'), false, `Chapter leaked ＃: ${ch.title}`);
+  }
+  for (const p of doc.paragraphs) {
+    assert.equal(p.text.includes('#'), false, `Paragraph leaked #: ${p.text}`);
+    assert.equal(p.text.includes('**'), false, `Paragraph leaked **: ${p.text}`);
   }
 
-  // Rebuilding with an existing manual bookmark + previous auto bookmarks must keep manual and not duplicate auto
+  // Rebuilding strips any legacy auto: true bookmarks while preserving manual user bookmarks
   const lastPara = doc.paragraphs[doc.paragraphs.length - 1];
   const manualBookmark = {
     id: 'bm_manual_1',
@@ -698,24 +715,25 @@ I like that it's a hands-on position where I can work with actual vehicle system
     sentenceId: lastPara.sentenceIds[0] ?? '',
     createdAt: Date.now(),
   };
+  const legacyAutoBookmark = {
+    id: 'bm_auto_0',
+    label: 'Old auto bookmark',
+    chunkIndex: 0,
+    paragraphId: lastPara.id,
+    sentenceId: lastPara.sentenceIds[0] ?? '',
+    createdAt: Date.now(),
+    auto: true,
+  };
   const rebuilt = buildDocumentStructure({
-    id: 'doc_auto_bm',
+    id: 'doc_nested_chapters',
     title: 'PACCAR Prep',
     rawText: iosPastedDoc,
     sourceType: 'text',
-    bookmarks: [...doc.bookmarks, manualBookmark],
+    bookmarks: [manualBookmark, legacyAutoBookmark as never],
   });
 
-  assert.equal(
-    rebuilt.bookmarks.filter((b) => b.id === 'bm_manual_1').length,
-    1,
-    'Manual bookmark must be preserved'
-  );
-  assert.equal(
-    rebuilt.bookmarks.filter((b) => b.auto).length,
-    doc.bookmarks.length,
-    'Auto bookmarks must not duplicate on rebuild'
-  );
+  assert.equal(rebuilt.bookmarks.length, 1);
+  assert.equal(rebuilt.bookmarks[0].id, 'bm_manual_1');
 });
 
 test('concatMp3Bytes strips embedded ID3 tags cleanly and encodeMp3BytesAsync encodes without blocking', async () => {
@@ -798,4 +816,107 @@ test('iOS keep-alive WAV uses ultra-quiet non-zero dither and auto-download is s
     true
   );
 });
+
+test('API origin guard blocks unauthorized cross-origin calls while permitting same-origin and ALLOWED_ORIGINS relays', async () => {
+  const { checkRequestOrigin, createSlidingWindowRateLimiter, getClientIp } = await import(
+    '../../api/tts/edge'
+  );
+
+  // Same-origin browser POST allowed
+  assert.equal(
+    checkRequestOrigin({
+      host: 'vocalis.example.com',
+      origin: 'https://vocalis.example.com',
+    }).allowed,
+    true
+  );
+
+  // Unauthorized cross-origin POST blocked
+  const blocked = checkRequestOrigin({
+    host: 'vocalis.example.com',
+    origin: 'https://evil-scraper.example.net',
+  });
+  assert.equal(blocked.allowed, false);
+
+  // Explicitly allowlisted personal relay origin allowed with matching CORS origin
+  const relayAllowed = checkRequestOrigin(
+    {
+      host: 'my-relay.vercel.app',
+      origin: 'https://vocalis.example.com',
+    },
+    'https://vocalis.example.com, https://other.example.org'
+  );
+  assert.equal(relayAllowed.allowed, true);
+  assert.equal(relayAllowed.corsOrigin, 'https://vocalis.example.com');
+
+  // Cross-site fetch without Origin header blocked via Sec-Fetch-Site
+  assert.equal(
+    checkRequestOrigin({
+      host: 'vocalis.example.com',
+      'sec-fetch-site': 'cross-site',
+    }).allowed,
+    false
+  );
+
+  // Client IP extraction prefers first forwarded IP
+  assert.equal(
+    getClientIp({ 'x-forwarded-for': '203.0.113.5, 10.0.0.1' }, '127.0.0.1'),
+    '203.0.113.5'
+  );
+
+  // Per-IP sliding-window rate limiter enforces request and character budgets and resets after window
+  const limiter = createSlidingWindowRateLimiter({
+    windowMs: 1000,
+    maxRequests: 2,
+    maxChars: 500,
+  });
+  const t0 = 10_000;
+  assert.equal(limiter.consume('1.2.3.4', 200, t0).allowed, true);
+  assert.equal(limiter.consume('1.2.3.4', 200, t0 + 100).allowed, true);
+  // 3rd request within window is blocked
+  const denied = limiter.consume('1.2.3.4', 50, t0 + 200);
+  assert.equal(denied.allowed, false);
+  assert.ok(denied.retryAfterSec >= 1);
+  // Different IP is unaffected
+  assert.equal(limiter.consume('5.6.7.8', 200, t0 + 200).allowed, true);
+  // After window expires, first IP is allowed again
+  assert.equal(limiter.consume('1.2.3.4', 200, t0 + 1200).allowed, true);
+});
+
+test('Support URL validator rejects unsafe schemes, defaults to Vocalis Buy Me a Coffee, and sample document builds clean nested sections', async () => {
+  const { DEFAULT_SUPPORT_URL, getSupportConfig, parseSafeSupportUrl } = await import(
+    '../utils/support'
+  );
+  const { SAMPLE_DOCUMENT } = await import('./sampleDocument');
+
+  assert.equal(parseSafeSupportUrl('https://buymeacoffee.com/vocalisstudio'), 'https://buymeacoffee.com/vocalisstudio');
+  assert.equal(parseSafeSupportUrl('http://buymeacoffee.com/vocalisstudio'), null);
+  assert.equal(parseSafeSupportUrl('javascript:alert(1)'), null);
+
+  assert.equal(DEFAULT_SUPPORT_URL, 'https://buymeacoffee.com/vocalisstudio');
+  const defaultSupport = getSupportConfig({});
+  assert.deepEqual(defaultSupport, {
+    url: 'https://buymeacoffee.com/vocalisstudio',
+    label: 'Buy Me a Coffee',
+  });
+  assert.equal(getSupportConfig({ VITE_SUPPORT_URL: 'none' }), null);
+  assert.deepEqual(
+    getSupportConfig({
+      VITE_SUPPORT_URL: 'https://ko-fi.com/vocalisstudio',
+      VITE_SUPPORT_LABEL: 'Support Vocalis',
+    }),
+    { url: 'https://ko-fi.com/vocalisstudio', label: 'Support Vocalis' }
+  );
+
+  const sampleDoc = buildDocumentStructure({
+    id: 'doc_sample_test',
+    title: SAMPLE_DOCUMENT.title,
+    rawText: SAMPLE_DOCUMENT.rawText,
+    sourceType: SAMPLE_DOCUMENT.sourceType,
+  });
+  assert.equal(sampleDoc.chapters.length, 4);
+  assert.equal(sampleDoc.bookmarks.length, 0);
+  assert.ok(sampleDoc.chapters.some((c) => c.level === 3));
+});
+
 

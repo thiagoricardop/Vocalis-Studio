@@ -34,6 +34,7 @@ import {
 } from '../engines/iosAudioSession';
 import { ClipAudioPlayer, ProgressiveAudioPlayer } from '../engines/progressivePlayer';
 import { edgeProvider, RateLimitError } from '../engines/ttsProvider';
+import { SAMPLE_DOCUMENT } from '../core/sampleDocument';
 import {
   createDownloadableFile,
   type ReadyDownloadFile,
@@ -209,6 +210,7 @@ export interface VocalisState {
     sourceType?: StudioDocument['sourceType'],
     fileName?: string
   ) => void;
+  loadSampleAndPlay: () => Promise<void>;
   selectDocument: (docId: string) => void;
   deleteDocument: (docId: string) => void;
   updateActiveDocumentText: (newRawText: string, newTitle?: string) => void;
@@ -727,7 +729,7 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
       }
 
       // Upgrade any saved documents that still have tiny/oversized legacy chunks, raw Markdown syntax,
-      // or missing automatic bookmarks from Markdown symbols (#, ##, **).
+      // legacy auto-generated bookmarks, or chapters missing heading levels (##, ###, ####).
       const optimizedDocs = docs.map((d) => {
         const hasLegacyTinyChunks =
           d.rawText.length > 900 &&
@@ -737,14 +739,19 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         const hasUnparsedMarkdown =
           d.paragraphs.some((p) => /(?:^|\s)#{1,6}\s|\*\*[^*]+\*\*/.test(p.text)) ||
           d.sentences.some((s) => /(?:^|\s)#{1,6}\s|\*\*[^*]+\*\*/.test(s.normalizedText));
-        const hasMissingAutoBookmarks =
-          /(?:^|\n)[ \t\u00A0\u200B]*(?:#{1,6}|＃{1,6}|\*\*[^*\n]{2,120}\*\*)/m.test(d.rawText) &&
-          !d.bookmarks.some((bm) => bm.auto);
+        const hasLegacyAutoBookmarks = d.bookmarks.some(
+          (bm) => Boolean((bm as { auto?: boolean }).auto)
+        );
+        const hasMissingChapterLevels =
+          d.chapters.some((ch) => typeof ch.level !== 'number') ||
+          (/(?:^|\n)[ \t\u00A0\u200B]*(?:#{4,6}|＃{4,6})/m.test(d.rawText) &&
+            !d.chapters.some((ch) => (ch.level ?? 1) >= 4));
         if (
           !hasLegacyTinyChunks &&
           !hasOversizedChunks &&
           !hasUnparsedMarkdown &&
-          !hasMissingAutoBookmarks
+          !hasLegacyAutoBookmarks &&
+          !hasMissingChapterLevels
         ) {
           return d;
         }
@@ -976,6 +983,17 @@ export const useVocalisStore = create<VocalisState>((set, get) => {
         selectedParagraphId: null,
         selectedSentenceId: null,
       }));
+    },
+
+    loadSampleAndPlay: async () => {
+      // Unlock iOS/Safari audio synchronously inside the user's tap gesture before async synthesis
+      unlockAudioEngine();
+      get().createNewDocument(
+        SAMPLE_DOCUMENT.title,
+        SAMPLE_DOCUMENT.rawText,
+        SAMPLE_DOCUMENT.sourceType
+      );
+      await get().generateAndPlay({ startChunkIndex: 0, playImmediately: true });
     },
 
     selectDocument: (docId) => {

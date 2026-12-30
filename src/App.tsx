@@ -1,4 +1,4 @@
-import { Download, Share2, X } from 'lucide-react';
+import { Coffee, Download, Share2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { ComparisonLabView } from './components/ComparisonLabView';
 import { ExportCenterView } from './components/ExportCenterView';
@@ -15,6 +15,7 @@ import {
   shouldHighlightManualSaveBar,
 } from './utils/download';
 import { cn, formatBytes } from './utils/format';
+import { getSupportConfig } from './utils/support';
 
 export default function App() {
   const bootstrap = useVocalisStore((s) => s.bootstrap);
@@ -170,6 +171,21 @@ export default function App() {
                   )}
                 </>
               )}
+              {(() => {
+                const support = getSupportConfig();
+                if (!support) return null;
+                return (
+                  <a
+                    href={support.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-amber-300/80 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 font-medium hover:bg-amber-100 dark:hover:bg-amber-950 transition-colors"
+                  >
+                    <Coffee className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                    {support.label}
+                  </a>
+                );
+              })()}
               <button
                 type="button"
                 onClick={clearReadyDownload}

@@ -610,10 +610,205 @@ function sendJson(res: ServerResponse, status: number, payload: Record<string, u
   res.end(JSON.stringify(payload));
 }
 
+type HeaderBag = Record<string, string | string[] | undefined> | undefined;
+
+function readHeader(headers: HeaderBag, name: string): string {
+  if (!headers) return '';
+  const direct = headers[name] ?? headers[name.toLowerCase()];
+  if (Array.isArray(direct)) return (direct[0] ?? '').trim();
+  return typeof direct === 'string' ? direct.trim() : '';
+}
+
+export function parseAllowedOrigins(rawEnv?: string): Set<string> {
+  const allowed = new Set<string>();
+  const source = rawEnv ?? process.env.ALLOWED_ORIGINS ?? '';
+  for (const entry of source.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        allowed.add(parsed.origin.toLowerCase());
+      }
+    } catch {
+      // Ignore malformed entries
+    }
+  }
+  return allowed;
+}
+
+export interface OriginCheckResult {
+  allowed: boolean;
+  corsOrigin?: string;
+  error?: string;
+}
+
+/**
+ * Protects /api/tts/edge from unauthorized cross-site embedding or scraping while
+ * supporting same-origin browser requests and explicit ALLOWED_ORIGINS personal relays.
+ */
+export function checkRequestOrigin(
+  headers: HeaderBag,
+  allowedOriginsEnv?: string
+): OriginCheckResult {
+  const originHeader = readHeader(headers, 'origin');
+  const refererHeader = readHeader(headers, 'referer');
+  const secFetchSite = readHeader(headers, 'sec-fetch-site').toLowerCase();
+  const forwardedHost = readHeader(headers, 'x-forwarded-host').split(',')[0]?.trim() || '';
+  const hostHeader = (forwardedHost || readHeader(headers, 'host')).toLowerCase();
+  const allowedOrigins = parseAllowedOrigins(allowedOriginsEnv);
+
+  if (originHeader) {
+    try {
+      const parsed = new URL(originHeader);
+      const originLower = parsed.origin.toLowerCase();
+      if (hostHeader && parsed.host.toLowerCase() === hostHeader) {
+        return { allowed: true };
+      }
+      if (allowedOrigins.has(originLower)) {
+        return { allowed: true, corsOrigin: parsed.origin };
+      }
+      return {
+        allowed: false,
+        error: 'Cross-origin requests are not allowed for this speech endpoint.',
+      };
+    } catch {
+      return {
+        allowed: false,
+        error: 'Invalid request origin.',
+      };
+    }
+  }
+
+  if (secFetchSite === 'cross-site') {
+    return {
+      allowed: false,
+      error: 'Cross-site requests are not allowed for this speech endpoint.',
+    };
+  }
+
+  if (refererHeader && hostHeader) {
+    try {
+      const parsed = new URL(refererHeader);
+      const refOriginLower = parsed.origin.toLowerCase();
+      if (parsed.host.toLowerCase() === hostHeader || allowedOrigins.has(refOriginLower)) {
+        return { allowed: true };
+      }
+      return {
+        allowed: false,
+        error: 'Cross-origin requests are not allowed for this speech endpoint.',
+      };
+    } catch {
+      return { allowed: false, error: 'Invalid request referer.' };
+    }
+  }
+
+  return { allowed: true };
+}
+
+export function applyCorsHeaders(res: ServerResponse, corsOrigin?: string): void {
+  if (!corsOrigin) return;
+  res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Max-Age', '600');
+}
+
+export function getClientIp(headers: HeaderBag, remoteAddress?: string | null): string {
+  const vercelFwd = readHeader(headers, 'x-vercel-forwarded-for');
+  if (vercelFwd) return vercelFwd.split(',')[0].trim();
+  const fwd = readHeader(headers, 'x-forwarded-for');
+  if (fwd) return fwd.split(',')[0].trim();
+  const realIp = readHeader(headers, 'x-real-ip');
+  if (realIp) return realIp;
+  return (remoteAddress || 'local').trim();
+}
+
+export interface RateLimitDecision {
+  allowed: boolean;
+  retryAfterSec: number;
+  remainingRequests: number;
+}
+
+interface RateBucketEntry {
+  ts: number;
+  chars: number;
+}
+
+export function createSlidingWindowRateLimiter(options?: {
+  windowMs?: number;
+  maxRequests?: number;
+  maxChars?: number;
+  maxTrackedKeys?: number;
+}) {
+  const windowMs = options?.windowMs ?? 60_000;
+  const maxRequests = options?.maxRequests ?? 45;
+  const maxChars = options?.maxChars ?? 60_000;
+  const maxTrackedKeys = options?.maxTrackedKeys ?? 2000;
+  const buckets = new Map<string, RateBucketEntry[]>();
+
+  return {
+    consume(key: string, charCount: number, now = Date.now()): RateLimitDecision {
+      const cutoff = now - windowMs;
+      const existing = buckets.get(key) ?? [];
+      const active = existing.filter((entry) => entry.ts > cutoff);
+
+      const usedChars = active.reduce((sum, entry) => sum + entry.chars, 0);
+      if (active.length >= maxRequests || usedChars + charCount > maxChars) {
+        const oldestTs = active[0]?.ts ?? now;
+        const retryAfterSec = Math.max(1, Math.ceil((oldestTs + windowMs - now) / 1000));
+        buckets.set(key, active);
+        return {
+          allowed: false,
+          retryAfterSec,
+          remainingRequests: Math.max(0, maxRequests - active.length),
+        };
+      }
+
+      active.push({ ts: now, chars: Math.max(1, charCount) });
+      // Refresh LRU insertion order
+      buckets.delete(key);
+      buckets.set(key, active);
+
+      if (buckets.size > maxTrackedKeys) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey) buckets.delete(oldestKey);
+      }
+
+      return {
+        allowed: true,
+        retryAfterSec: 0,
+        remainingRequests: Math.max(0, maxRequests - active.length),
+      };
+    },
+  };
+}
+
+export const defaultEdgeRateLimiter = createSlidingWindowRateLimiter();
+
 export default async function handler(req: VercelRequest, res: ServerResponse): Promise<void> {
+  const originCheck = checkRequestOrigin(req.headers);
+  applyCorsHeaders(res, originCheck.corsOrigin);
+
+  if (req.method === 'OPTIONS') {
+    if (!originCheck.allowed) {
+      sendJson(res, 403, { error: originCheck.error || 'Origin not allowed.' });
+      return;
+    }
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+
   if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
+    res.setHeader('Allow', 'POST, OPTIONS');
     sendJson(res, 405, { error: 'Method not allowed.' });
+    return;
+  }
+
+  if (!originCheck.allowed) {
+    sendJson(res, 403, { error: originCheck.error || 'Origin not allowed.' });
     return;
   }
 
@@ -632,6 +827,16 @@ export default async function handler(req: VercelRequest, res: ServerResponse): 
   const validated = validateEdgeSynthesisInput(body);
   if (!validated.ok) {
     sendJson(res, validated.status, { error: validated.error });
+    return;
+  }
+
+  const clientIp = getClientIp(req.headers, req.socket?.remoteAddress);
+  const rateDecision = defaultEdgeRateLimiter.consume(clientIp, validated.text.length);
+  if (!rateDecision.allowed) {
+    res.setHeader('Retry-After', String(rateDecision.retryAfterSec));
+    sendJson(res, 429, {
+      error: `Too many requests. Please wait ${rateDecision.retryAfterSec}s and try again.`,
+    });
     return;
   }
 

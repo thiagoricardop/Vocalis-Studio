@@ -1,6 +1,6 @@
 import {
-  AudioLines,
   BookOpen,
+  Coffee,
   Download,
   FilePlus2,
   FolderOpen,
@@ -13,6 +13,7 @@ import {
 import { useVocalisStore } from '../store/useVocalisStore';
 import type { NavSection } from '../types';
 import { cn } from '../utils/format';
+import { getSupportConfig } from '../utils/support';
 
 interface SidebarProps {
   mobileOpen: boolean;
@@ -55,9 +56,13 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
           onClick={() => handleNav('workspace')}
           className="flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 rounded-md"
         >
-          <span className="flex h-7 w-7 items-center justify-center rounded-md bg-indigo-600 text-white shrink-0">
-            <AudioLines className="h-4 w-4" aria-hidden="true" />
-          </span>
+          <img
+            src="/favicon.svg"
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className="h-7 w-7 shrink-0"
+          />
           <span className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-50 whitespace-nowrap">
             Vocalis Studio
           </span>
@@ -149,8 +154,23 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
         )}
       </div>
 
-      {/* Studio Engine Footer */}
-      <div className="p-4 border-t border-zinc-200 dark:border-zinc-800 shrink-0">
+      {/* Studio Engine & Optional Support Footer */}
+      <div className="p-4 border-t border-zinc-200 dark:border-zinc-800 shrink-0 space-y-3">
+        {(() => {
+          const support = getSupportConfig();
+          if (!support) return null;
+          return (
+            <a
+              href={support.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 hover:bg-amber-100/80 dark:hover:bg-amber-950/70 transition-colors"
+            >
+              <Coffee className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <span className="truncate">{support.label}</span>
+            </a>
+          );
+        })()}
         <div className="flex items-start gap-2.5">
           <Volume2 className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" aria-hidden="true" />
           <div className="min-w-0">

@@ -339,13 +339,20 @@ export function ExportCenterView({ onOpenMobileMenu }: ExportCenterViewProps) {
                     id="export-chapter"
                     value={selectedChapterId || doc.chapters[0]?.id}
                     onChange={(e) => setSelectedChapterId(e.target.value)}
-                    className="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                    className="w-full px-3 py-2 text-base sm:text-sm rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
                   >
-                    {doc.chapters.map((ch) => (
-                      <option key={ch.id} value={ch.id}>
-                        {ch.index + 1}. {ch.title}
-                      </option>
-                    ))}
+                    {(() => {
+                      const minLevel = Math.min(...doc.chapters.map((c) => c.level ?? 1));
+                      return doc.chapters.map((ch) => {
+                        const depth = Math.max(0, Math.min(4, (ch.level ?? 1) - minLevel));
+                        const prefix = depth > 0 ? `${'— '.repeat(depth)}` : '';
+                        return (
+                          <option key={ch.id} value={ch.id}>
+                            {prefix}{ch.index + 1}. {ch.title}
+                          </option>
+                        );
+                      });
+                    })()}
                   </select>
                 </div>
               )}

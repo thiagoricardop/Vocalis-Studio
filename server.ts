@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  applyCorsHeaders,
+  checkRequestOrigin,
+  defaultEdgeRateLimiter,
   EDGE_STATUS_PAYLOAD,
+  getClientIp,
   isAbortError,
   isRateLimitErrorMessage,
   isTimeoutErrorMessage,
@@ -44,15 +48,44 @@ async function startServer() {
     res.status(200).json({ ok: true });
   });
 
-  app.get('/api/tts/edge/status', (_req, res) => {
+  app.options('/api/tts/edge', (req, res) => {
+    const originCheck = checkRequestOrigin(req.headers);
+    applyCorsHeaders(res, originCheck.corsOrigin);
+    if (!originCheck.allowed) {
+      res.status(403).json({ error: originCheck.error || 'Origin not allowed.' });
+      return;
+    }
+    res.status(204).end();
+  });
+
+  app.get('/api/tts/edge/status', (req, res) => {
+    const originCheck = checkRequestOrigin(req.headers);
+    applyCorsHeaders(res, originCheck.corsOrigin);
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.json(EDGE_STATUS_PAYLOAD);
   });
 
   app.post('/api/tts/edge', async (req, res) => {
+    const originCheck = checkRequestOrigin(req.headers);
+    applyCorsHeaders(res, originCheck.corsOrigin);
+    if (!originCheck.allowed) {
+      res.status(403).json({ error: originCheck.error || 'Origin not allowed.' });
+      return;
+    }
+
     const validated = validateEdgeSynthesisInput(req.body);
     if (!validated.ok) {
       res.status(validated.status).json({ error: validated.error });
+      return;
+    }
+
+    const clientIp = getClientIp(req.headers, req.socket?.remoteAddress);
+    const rateDecision = defaultEdgeRateLimiter.consume(clientIp, validated.text.length);
+    if (!rateDecision.allowed) {
+      res.setHeader('Retry-After', String(rateDecision.retryAfterSec));
+      res.status(429).json({
+        error: `Too many requests. Please wait ${rateDecision.retryAfterSec}s and try again.`,
+      });
       return;
     }
 

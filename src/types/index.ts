@@ -78,6 +78,8 @@ export interface DocumentChapter {
   id: string;
   index: number;
   title: string;
+  /** Heading depth (1 = #, 2 = ##, 3 = ###, 4 = ####, etc.) for nested outline display. */
+  level?: number;
   paragraphIds: string[];
   startOffset: number;
   endOffset: number;
@@ -110,10 +112,6 @@ export interface DocumentBookmark {
   sentenceId: string;
   chunkIndex: number;
   createdAt: number;
-  /** True when automatically extracted from Markdown heading/section symbols (#, ##, **). */
-  auto?: boolean;
-  /** Heading depth (1-4) for visual hierarchy in the Bookmarks panel. */
-  level?: number;
 }
 
 export interface StudioDocument {
